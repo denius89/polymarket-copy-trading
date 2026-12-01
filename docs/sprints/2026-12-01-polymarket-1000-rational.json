@@ -1,0 +1,2139 @@
+{
+  "profiledControl": {
+    "statePlan": "sealed",
+    "comparedStockSnapshots": 6038,
+    "subsequentInvalidChangeRejected": true,
+    "mode": "ladder",
+    "fullGraphAuditCount": 1000,
+    "twoMarkets": true,
+    "interruptedReservationRolledBack": true,
+    "seedHeadMs": 444,
+    "lateBookCommits": 0,
+    "commitBudgetMs": 25,
+    "profile": "retained-native-financial-core",
+    "server_version": "17.11",
+    "order": "least-served",
+    "cpu": "Apple M3",
+    "logicalCpus": 8,
+    "memoryBytes": 8589934592,
+    "writers": 8,
+    "databases": 8,
+    "maxPredicateLocks": 64,
+    "bookLifetimeMs": 2000,
+    "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+    "definitions": {
+      "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+      "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+      "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+      "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+      "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+      "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+      "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+      "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+    },
+    "cohorts": [
+      {
+        "subscribers": 1000,
+        "waves": [
+          {
+            "number": 1,
+            "purchased": 902,
+            "financialP95Ms": {
+              "reserveMs": 6.519,
+              "settleMs": 7.755,
+              "constraintsMs": 9.59,
+              "commitMs": 1.308
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 85540,
+                "selfMs": 1784
+              },
+              {
+                "name": "cmp",
+                "calls": 82810,
+                "selfMs": 1325
+              },
+              {
+                "name": "keys",
+                "calls": 60060,
+                "selfMs": 1217
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 5460,
+                "selfMs": 1187
+              },
+              {
+                "name": "valid_q",
+                "calls": 53690,
+                "selfMs": 1064
+              },
+              {
+                "name": "q",
+                "calls": 180236,
+                "selfMs": 808
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 910,
+                "selfMs": 688
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1820,
+                "selfMs": 473
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 20930,
+                "selfMs": 416
+              },
+              {
+                "name": "settle",
+                "calls": 910,
+                "selfMs": 382
+              },
+              {
+                "name": "event_time",
+                "calls": 3640,
+                "selfMs": 313
+              },
+              {
+                "name": "negq",
+                "calls": 27300,
+                "selfMs": 306
+              },
+              {
+                "name": "positive",
+                "calls": 27300,
+                "selfMs": 300
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3640,
+                "selfMs": 296
+              },
+              {
+                "name": "shape",
+                "calls": 4550,
+                "selfMs": 290
+              },
+              {
+                "name": "subq",
+                "calls": 20020,
+                "selfMs": 277
+              },
+              {
+                "name": "nonnegative",
+                "calls": 21840,
+                "selfMs": 269
+              },
+              {
+                "name": "snapshot",
+                "calls": 1820,
+                "selfMs": 245
+              },
+              {
+                "name": "reserve",
+                "calls": 910,
+                "selfMs": 237
+              },
+              {
+                "name": "enforce",
+                "calls": 20930,
+                "selfMs": 184
+              },
+              {
+                "name": "record_result",
+                "calls": 1820,
+                "selfMs": 182
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 910,
+                "selfMs": 172
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1820,
+                "selfMs": 140
+              },
+              {
+                "name": "mulq",
+                "calls": 8190,
+                "selfMs": 131
+              },
+              {
+                "name": "read_state",
+                "calls": 1820,
+                "selfMs": 110
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 910,
+                "selfMs": 80
+              },
+              {
+                "name": "compute_state",
+                "calls": 3640,
+                "selfMs": 48
+              },
+              {
+                "name": "divq",
+                "calls": 1820,
+                "selfMs": 28
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 910,
+                "selfMs": 17
+              },
+              {
+                "name": "decision_time",
+                "calls": 1820,
+                "selfMs": 12
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 2730,
+                "selfMs": 8
+              }
+            ],
+            "certifiedTailCount": 902,
+            "within30s": 902,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 90,
+            "commitP95Ms": 1882,
+            "lastCommitMs": 1979,
+            "audit": {
+              "purchases": 902,
+              "cashDebits": 902,
+              "totalDebitedUsd": 9020,
+              "freeUsd": 190980,
+              "repeatOwners": 0,
+              "distribution": {
+                "0": 98,
+                "1": 902
+              }
+            }
+          },
+          {
+            "number": 2,
+            "purchased": 809,
+            "financialP95Ms": {
+              "reserveMs": 8.62,
+              "settleMs": 8.617,
+              "constraintsMs": 10.438,
+              "commitMs": 1.409
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 115624,
+                "selfMs": 2195
+              },
+              {
+                "name": "cmp",
+                "calls": 84413,
+                "selfMs": 1329
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 4902,
+                "selfMs": 1256
+              },
+              {
+                "name": "keys",
+                "calls": 62550,
+                "selfMs": 1252
+              },
+              {
+                "name": "valid_q",
+                "calls": 56831,
+                "selfMs": 1131
+              },
+              {
+                "name": "q",
+                "calls": 209220,
+                "selfMs": 972
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 817,
+                "selfMs": 582
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1634,
+                "selfMs": 437
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 20229,
+                "selfMs": 366
+              },
+              {
+                "name": "nonnegative",
+                "calls": 28236,
+                "selfMs": 337
+              },
+              {
+                "name": "settle",
+                "calls": 817,
+                "selfMs": 329
+              },
+              {
+                "name": "event_time",
+                "calls": 3268,
+                "selfMs": 313
+              },
+              {
+                "name": "snapshot",
+                "calls": 1634,
+                "selfMs": 286
+              },
+              {
+                "name": "shape",
+                "calls": 4085,
+                "selfMs": 281
+              },
+              {
+                "name": "positive",
+                "calls": 24510,
+                "selfMs": 277
+              },
+              {
+                "name": "negq",
+                "calls": 24510,
+                "selfMs": 275
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3268,
+                "selfMs": 264
+              },
+              {
+                "name": "subq",
+                "calls": 17974,
+                "selfMs": 257
+              },
+              {
+                "name": "reserve",
+                "calls": 817,
+                "selfMs": 194
+              },
+              {
+                "name": "record_result",
+                "calls": 1634,
+                "selfMs": 175
+              },
+              {
+                "name": "enforce",
+                "calls": 20229,
+                "selfMs": 161
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 817,
+                "selfMs": 146
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1634,
+                "selfMs": 131
+              },
+              {
+                "name": "mulq",
+                "calls": 7353,
+                "selfMs": 118
+              },
+              {
+                "name": "read_state",
+                "calls": 1634,
+                "selfMs": 108
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 817,
+                "selfMs": 65
+              },
+              {
+                "name": "compute_state",
+                "calls": 3268,
+                "selfMs": 47
+              },
+              {
+                "name": "divq",
+                "calls": 1634,
+                "selfMs": 28
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 817,
+                "selfMs": 17
+              },
+              {
+                "name": "decision_time",
+                "calls": 1634,
+                "selfMs": 10
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 3889,
+                "selfMs": 10
+              }
+            ],
+            "certifiedTailCount": 809,
+            "within30s": 809,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 183,
+            "commitP95Ms": 1881,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 1711,
+              "cashDebits": 1711,
+              "totalDebitedUsd": 17110,
+              "freeUsd": 182890,
+              "repeatOwners": 711,
+              "distribution": {
+                "1": 289,
+                "2": 711
+              }
+            }
+          },
+          {
+            "number": 3,
+            "purchased": 808,
+            "financialP95Ms": {
+              "reserveMs": 8.433,
+              "settleMs": 8.339,
+              "constraintsMs": 10.431,
+              "commitMs": 1.381
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 147790,
+                "selfMs": 2450
+              },
+              {
+                "name": "cmp",
+                "calls": 85160,
+                "selfMs": 1342
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 4896,
+                "selfMs": 1339
+              },
+              {
+                "name": "keys",
+                "calls": 63510,
+                "selfMs": 1238
+              },
+              {
+                "name": "valid_q",
+                "calls": 57798,
+                "selfMs": 1140
+              },
+              {
+                "name": "q",
+                "calls": 242308,
+                "selfMs": 1106
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 816,
+                "selfMs": 581
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1632,
+                "selfMs": 428
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 20018,
+                "selfMs": 355
+              },
+              {
+                "name": "nonnegative",
+                "calls": 29238,
+                "selfMs": 324
+              },
+              {
+                "name": "settle",
+                "calls": 816,
+                "selfMs": 316
+              },
+              {
+                "name": "event_time",
+                "calls": 3264,
+                "selfMs": 314
+              },
+              {
+                "name": "negq",
+                "calls": 24480,
+                "selfMs": 275
+              },
+              {
+                "name": "shape",
+                "calls": 4080,
+                "selfMs": 269
+              },
+              {
+                "name": "positive",
+                "calls": 24480,
+                "selfMs": 268
+              },
+              {
+                "name": "snapshot",
+                "calls": 1632,
+                "selfMs": 254
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3264,
+                "selfMs": 251
+              },
+              {
+                "name": "subq",
+                "calls": 17952,
+                "selfMs": 246
+              },
+              {
+                "name": "reserve",
+                "calls": 816,
+                "selfMs": 188
+              },
+              {
+                "name": "record_result",
+                "calls": 1632,
+                "selfMs": 172
+              },
+              {
+                "name": "enforce",
+                "calls": 20018,
+                "selfMs": 172
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 816,
+                "selfMs": 159
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1632,
+                "selfMs": 119
+              },
+              {
+                "name": "mulq",
+                "calls": 7344,
+                "selfMs": 116
+              },
+              {
+                "name": "read_state",
+                "calls": 1632,
+                "selfMs": 108
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 816,
+                "selfMs": 58
+              },
+              {
+                "name": "compute_state",
+                "calls": 3264,
+                "selfMs": 47
+              },
+              {
+                "name": "divq",
+                "calls": 1632,
+                "selfMs": 26
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 816,
+                "selfMs": 14
+              },
+              {
+                "name": "decision_time",
+                "calls": 1632,
+                "selfMs": 10
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 4416,
+                "selfMs": 10
+              }
+            ],
+            "certifiedTailCount": 808,
+            "within30s": 808,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 184,
+            "commitP95Ms": 1877,
+            "lastCommitMs": 1969,
+            "audit": {
+              "purchases": 2519,
+              "cashDebits": 2519,
+              "totalDebitedUsd": 25190,
+              "freeUsd": 174810,
+              "repeatOwners": 1000,
+              "distribution": {
+                "2": 481,
+                "3": 519
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "final": {
+      "purchases": 2519,
+      "cashDebits": 2519,
+      "totalDebitedUsd": 25190,
+      "freeUsd": 174810,
+      "repeatOwners": 1000,
+      "distribution": {
+        "2": 481,
+        "3": 519
+      }
+    },
+    "replayedAfterServerRestart": 2519
+  },
+  "profiledNative": {
+    "statePlan": "rational",
+    "comparedStockSnapshots": 6706,
+    "subsequentInvalidChangeRejected": true,
+    "mode": "ladder",
+    "fullGraphAuditCount": 1000,
+    "twoMarkets": true,
+    "interruptedReservationRolledBack": true,
+    "seedHeadMs": 396,
+    "lateBookCommits": 0,
+    "commitBudgetMs": 25,
+    "profile": "retained-native-financial-core",
+    "server_version": "17.11",
+    "order": "least-served",
+    "cpu": "Apple M3",
+    "logicalCpus": 8,
+    "memoryBytes": 8589934592,
+    "writers": 8,
+    "databases": 8,
+    "maxPredicateLocks": 64,
+    "bookLifetimeMs": 2000,
+    "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+    "definitions": {
+      "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+      "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+      "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+      "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+      "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+      "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+      "polygon-portfolio-native-rational.sql": "172487ff6f5a84de29f4b17cd893ba15b72cb9dd6b7dbf66f1ad97e31dc2f585",
+      "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+      "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+    },
+    "cohorts": [
+      {
+        "subscribers": 1000,
+        "waves": [
+          {
+            "number": 1,
+            "purchased": 1000,
+            "financialP95Ms": {
+              "reserveMs": 5.672,
+              "settleMs": 6.079,
+              "constraintsMs": 8.231,
+              "commitMs": 1.053
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 94000,
+                "selfMs": 1927
+              },
+              {
+                "name": "cmp",
+                "calls": 91000,
+                "selfMs": 1411
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 6000,
+                "selfMs": 1212
+              },
+              {
+                "name": "valid_q",
+                "calls": 59000,
+                "selfMs": 885
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 1000,
+                "selfMs": 726
+              },
+              {
+                "name": "expected_journal",
+                "calls": 2000,
+                "selfMs": 506
+              },
+              {
+                "name": "q",
+                "calls": 139056,
+                "selfMs": 486
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 23000,
+                "selfMs": 445
+              },
+              {
+                "name": "settle",
+                "calls": 1000,
+                "selfMs": 393
+              },
+              {
+                "name": "event_time",
+                "calls": 4000,
+                "selfMs": 355
+              },
+              {
+                "name": "shape",
+                "calls": 5000,
+                "selfMs": 330
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 4000,
+                "selfMs": 325
+              },
+              {
+                "name": "negq",
+                "calls": 30000,
+                "selfMs": 318
+              },
+              {
+                "name": "positive",
+                "calls": 30000,
+                "selfMs": 299
+              },
+              {
+                "name": "keys",
+                "calls": 7000,
+                "selfMs": 283
+              },
+              {
+                "name": "nonnegative",
+                "calls": 24000,
+                "selfMs": 269
+              },
+              {
+                "name": "subq",
+                "calls": 22000,
+                "selfMs": 261
+              },
+              {
+                "name": "reserve",
+                "calls": 1000,
+                "selfMs": 261
+              },
+              {
+                "name": "snapshot",
+                "calls": 2000,
+                "selfMs": 253
+              },
+              {
+                "name": "enforce",
+                "calls": 23000,
+                "selfMs": 202
+              },
+              {
+                "name": "record_result",
+                "calls": 2000,
+                "selfMs": 199
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 1000,
+                "selfMs": 194
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 2000,
+                "selfMs": 155
+              },
+              {
+                "name": "mulq",
+                "calls": 9000,
+                "selfMs": 140
+              },
+              {
+                "name": "read_state",
+                "calls": 2000,
+                "selfMs": 125
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 1000,
+                "selfMs": 94
+              },
+              {
+                "name": "compute_state",
+                "calls": 4000,
+                "selfMs": 54
+              },
+              {
+                "name": "divq",
+                "calls": 2000,
+                "selfMs": 29
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 1000,
+                "selfMs": 22
+              },
+              {
+                "name": "decision_time",
+                "calls": 2000,
+                "selfMs": 11
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 3000,
+                "selfMs": 10
+              }
+            ],
+            "certifiedTailCount": 1000,
+            "within30s": 1000,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 0,
+            "expiredBeforeTransaction": 0,
+            "commitP95Ms": 1800,
+            "lastCommitMs": 1887,
+            "audit": {
+              "purchases": 1000,
+              "cashDebits": 1000,
+              "totalDebitedUsd": 10000,
+              "freeUsd": 190000,
+              "repeatOwners": 0,
+              "distribution": {
+                "1": 1000
+              }
+            }
+          },
+          {
+            "number": 2,
+            "purchased": 941,
+            "financialP95Ms": {
+              "reserveMs": 6.754,
+              "settleMs": 6.932,
+              "constraintsMs": 9.312,
+              "commitMs": 1.224
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 140304,
+                "selfMs": 2599
+              },
+              {
+                "name": "cmp",
+                "calls": 99540,
+                "selfMs": 1542
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 5688,
+                "selfMs": 1428
+              },
+              {
+                "name": "valid_q",
+                "calls": 67308,
+                "selfMs": 998
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 948,
+                "selfMs": 695
+              },
+              {
+                "name": "q",
+                "calls": 182964,
+                "selfMs": 631
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1896,
+                "selfMs": 500
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 23700,
+                "selfMs": 424
+              },
+              {
+                "name": "event_time",
+                "calls": 3792,
+                "selfMs": 363
+              },
+              {
+                "name": "settle",
+                "calls": 948,
+                "selfMs": 358
+              },
+              {
+                "name": "nonnegative",
+                "calls": 34128,
+                "selfMs": 348
+              },
+              {
+                "name": "shape",
+                "calls": 4740,
+                "selfMs": 309
+              },
+              {
+                "name": "snapshot",
+                "calls": 1896,
+                "selfMs": 308
+              },
+              {
+                "name": "negq",
+                "calls": 28440,
+                "selfMs": 300
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3792,
+                "selfMs": 296
+              },
+              {
+                "name": "positive",
+                "calls": 28440,
+                "selfMs": 275
+              },
+              {
+                "name": "keys",
+                "calls": 6636,
+                "selfMs": 271
+              },
+              {
+                "name": "subq",
+                "calls": 20856,
+                "selfMs": 243
+              },
+              {
+                "name": "reserve",
+                "calls": 948,
+                "selfMs": 211
+              },
+              {
+                "name": "record_result",
+                "calls": 1896,
+                "selfMs": 208
+              },
+              {
+                "name": "enforce",
+                "calls": 23700,
+                "selfMs": 193
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 948,
+                "selfMs": 185
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1896,
+                "selfMs": 141
+              },
+              {
+                "name": "mulq",
+                "calls": 8532,
+                "selfMs": 133
+              },
+              {
+                "name": "read_state",
+                "calls": 1896,
+                "selfMs": 124
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 948,
+                "selfMs": 67
+              },
+              {
+                "name": "compute_state",
+                "calls": 3792,
+                "selfMs": 57
+              },
+              {
+                "name": "divq",
+                "calls": 1896,
+                "selfMs": 28
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 948,
+                "selfMs": 17
+              },
+              {
+                "name": "decision_time",
+                "calls": 1896,
+                "selfMs": 11
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 4740,
+                "selfMs": 11
+              }
+            ],
+            "certifiedTailCount": 941,
+            "within30s": 941,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 7,
+            "expiredBeforeTransaction": 52,
+            "commitP95Ms": 1857,
+            "lastCommitMs": 1976,
+            "audit": {
+              "purchases": 1941,
+              "cashDebits": 1941,
+              "totalDebitedUsd": 19410,
+              "freeUsd": 180590,
+              "repeatOwners": 941,
+              "distribution": {
+                "1": 59,
+                "2": 941
+              }
+            }
+          },
+          {
+            "number": 3,
+            "purchased": 912,
+            "financialP95Ms": {
+              "reserveMs": 7.334,
+              "settleMs": 6.961,
+              "constraintsMs": 9.711,
+              "commitMs": 1.236
+            },
+            "functions": [
+              {
+                "name": "addq",
+                "calls": 180814,
+                "selfMs": 2835
+              },
+              {
+                "name": "cmp",
+                "calls": 98534,
+                "selfMs": 1542
+              },
+              {
+                "name": "compute_state_at",
+                "calls": 5520,
+                "selfMs": 1488
+              },
+              {
+                "name": "valid_q",
+                "calls": 67372,
+                "selfMs": 1027
+              },
+              {
+                "name": "q",
+                "calls": 222214,
+                "selfMs": 748
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 920,
+                "selfMs": 655
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1840,
+                "selfMs": 471
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 22882,
+                "selfMs": 416
+              },
+              {
+                "name": "event_time",
+                "calls": 3680,
+                "selfMs": 356
+              },
+              {
+                "name": "settle",
+                "calls": 920,
+                "selfMs": 350
+              },
+              {
+                "name": "nonnegative",
+                "calls": 35172,
+                "selfMs": 349
+              },
+              {
+                "name": "shape",
+                "calls": 4600,
+                "selfMs": 312
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3680,
+                "selfMs": 296
+              },
+              {
+                "name": "negq",
+                "calls": 27600,
+                "selfMs": 295
+              },
+              {
+                "name": "snapshot",
+                "calls": 1840,
+                "selfMs": 289
+              },
+              {
+                "name": "positive",
+                "calls": 27600,
+                "selfMs": 277
+              },
+              {
+                "name": "keys",
+                "calls": 6440,
+                "selfMs": 272
+              },
+              {
+                "name": "subq",
+                "calls": 20240,
+                "selfMs": 244
+              },
+              {
+                "name": "reserve",
+                "calls": 920,
+                "selfMs": 206
+              },
+              {
+                "name": "record_result",
+                "calls": 1840,
+                "selfMs": 199
+              },
+              {
+                "name": "enforce",
+                "calls": 22882,
+                "selfMs": 183
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 920,
+                "selfMs": 165
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1840,
+                "selfMs": 139
+              },
+              {
+                "name": "mulq",
+                "calls": 8280,
+                "selfMs": 127
+              },
+              {
+                "name": "read_state",
+                "calls": 1840,
+                "selfMs": 121
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 920,
+                "selfMs": 73
+              },
+              {
+                "name": "compute_state",
+                "calls": 3680,
+                "selfMs": 49
+              },
+              {
+                "name": "divq",
+                "calls": 1840,
+                "selfMs": 26
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 920,
+                "selfMs": 19
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 5402,
+                "selfMs": 13
+              },
+              {
+                "name": "decision_time",
+                "calls": 1840,
+                "selfMs": 11
+              }
+            ],
+            "certifiedTailCount": 912,
+            "within30s": 912,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 80,
+            "commitP95Ms": 1878,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 2853,
+              "cashDebits": 2853,
+              "totalDebitedUsd": 28530,
+              "freeUsd": 171470,
+              "repeatOwners": 1000,
+              "distribution": {
+                "2": 147,
+                "3": 853
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "final": {
+      "purchases": 2853,
+      "cashDebits": 2853,
+      "totalDebitedUsd": 28530,
+      "freeUsd": 171470,
+      "repeatOwners": 1000,
+      "distribution": {
+        "2": 147,
+        "3": 853
+      }
+    },
+    "replayedAfterServerRestart": 2853
+  },
+  "profiledBound": {
+    "statePlan": "bound",
+    "comparedStockSnapshots": 6680,
+    "subsequentInvalidChangeRejected": true,
+    "mode": "ladder",
+    "fullGraphAuditCount": 1000,
+    "twoMarkets": true,
+    "interruptedReservationRolledBack": true,
+    "seedHeadMs": 512,
+    "lateBookCommits": 0,
+    "commitBudgetMs": 25,
+    "profile": "retained-native-financial-core",
+    "server_version": "17.11",
+    "order": "least-served",
+    "cpu": "Apple M3",
+    "logicalCpus": 8,
+    "memoryBytes": 8589934592,
+    "writers": 8,
+    "databases": 8,
+    "maxPredicateLocks": 64,
+    "bookLifetimeMs": 2000,
+    "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+    "definitions": {
+      "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+      "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+      "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+      "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+      "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+      "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+      "polygon-portfolio-native-rational.sql": "172487ff6f5a84de29f4b17cd893ba15b72cb9dd6b7dbf66f1ad97e31dc2f585",
+      "polygon-portfolio-bound-arithmetic.sql": "8707fc0034cf9eb9f68baae2abd75e15304a31709631700db680a5a3f1e97209",
+      "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+      "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+    },
+    "cohorts": [
+      {
+        "subscribers": 1000,
+        "waves": [
+          {
+            "number": 1,
+            "purchased": 955,
+            "financialP95Ms": {
+              "reserveMs": 6.444,
+              "settleMs": 7.235,
+              "constraintsMs": 8.786,
+              "commitMs": 1.408
+            },
+            "functions": [
+              {
+                "name": "compute_state_at",
+                "calls": 5778,
+                "selfMs": 1832
+              },
+              {
+                "name": "valid_q",
+                "calls": 56817,
+                "selfMs": 1267
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 963,
+                "selfMs": 1025
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1926,
+                "selfMs": 960
+              },
+              {
+                "name": "subq",
+                "calls": 21186,
+                "selfMs": 761
+              },
+              {
+                "name": "addq",
+                "calls": 26081,
+                "selfMs": 643
+              },
+              {
+                "name": "positive",
+                "calls": 28890,
+                "selfMs": 585
+              },
+              {
+                "name": "nonnegative",
+                "calls": 23112,
+                "selfMs": 537
+              },
+              {
+                "name": "q",
+                "calls": 139691,
+                "selfMs": 490
+              },
+              {
+                "name": "settle",
+                "calls": 963,
+                "selfMs": 456
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 22149,
+                "selfMs": 446
+              },
+              {
+                "name": "negq",
+                "calls": 32742,
+                "selfMs": 402
+              },
+              {
+                "name": "event_time",
+                "calls": 3852,
+                "selfMs": 346
+              },
+              {
+                "name": "shape",
+                "calls": 4815,
+                "selfMs": 319
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3852,
+                "selfMs": 317
+              },
+              {
+                "name": "keys",
+                "calls": 6741,
+                "selfMs": 309
+              },
+              {
+                "name": "snapshot",
+                "calls": 1926,
+                "selfMs": 280
+              },
+              {
+                "name": "reserve",
+                "calls": 963,
+                "selfMs": 270
+              },
+              {
+                "name": "record_result",
+                "calls": 1926,
+                "selfMs": 210
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 963,
+                "selfMs": 193
+              },
+              {
+                "name": "enforce",
+                "calls": 22149,
+                "selfMs": 178
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1926,
+                "selfMs": 163
+              },
+              {
+                "name": "cmp",
+                "calls": 9710,
+                "selfMs": 160
+              },
+              {
+                "name": "mulq",
+                "calls": 8667,
+                "selfMs": 147
+              },
+              {
+                "name": "read_state",
+                "calls": 1926,
+                "selfMs": 120
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 963,
+                "selfMs": 87
+              },
+              {
+                "name": "compute_state",
+                "calls": 3852,
+                "selfMs": 59
+              },
+              {
+                "name": "divq",
+                "calls": 1926,
+                "selfMs": 30
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 963,
+                "selfMs": 25
+              },
+              {
+                "name": "decision_time",
+                "calls": 1926,
+                "selfMs": 13
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 2889,
+                "selfMs": 10
+              }
+            ],
+            "certifiedTailCount": 955,
+            "within30s": 955,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 37,
+            "commitP95Ms": 1895,
+            "lastCommitMs": 1975,
+            "audit": {
+              "purchases": 955,
+              "cashDebits": 955,
+              "totalDebitedUsd": 9550,
+              "freeUsd": 190450,
+              "repeatOwners": 0,
+              "distribution": {
+                "0": 45,
+                "1": 955
+              }
+            }
+          },
+          {
+            "number": 2,
+            "purchased": 957,
+            "financialP95Ms": {
+              "reserveMs": 6.721,
+              "settleMs": 6.877,
+              "constraintsMs": 9.07,
+              "commitMs": 1.231
+            },
+            "functions": [
+              {
+                "name": "compute_state_at",
+                "calls": 5790,
+                "selfMs": 2597
+              },
+              {
+                "name": "valid_q",
+                "calls": 67975,
+                "selfMs": 1411
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 965,
+                "selfMs": 930
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1930,
+                "selfMs": 896
+              },
+              {
+                "name": "subq",
+                "calls": 21230,
+                "selfMs": 710
+              },
+              {
+                "name": "nonnegative",
+                "calls": 34200,
+                "selfMs": 692
+              },
+              {
+                "name": "q",
+                "calls": 189605,
+                "selfMs": 639
+              },
+              {
+                "name": "addq",
+                "calls": 26055,
+                "selfMs": 627
+              },
+              {
+                "name": "positive",
+                "calls": 28950,
+                "selfMs": 560
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 24035,
+                "selfMs": 410
+              },
+              {
+                "name": "settle",
+                "calls": 965,
+                "selfMs": 404
+              },
+              {
+                "name": "negq",
+                "calls": 32810,
+                "selfMs": 394
+              },
+              {
+                "name": "event_time",
+                "calls": 3860,
+                "selfMs": 362
+              },
+              {
+                "name": "snapshot",
+                "calls": 1930,
+                "selfMs": 319
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3860,
+                "selfMs": 309
+              },
+              {
+                "name": "shape",
+                "calls": 4825,
+                "selfMs": 304
+              },
+              {
+                "name": "keys",
+                "calls": 6755,
+                "selfMs": 299
+              },
+              {
+                "name": "reserve",
+                "calls": 965,
+                "selfMs": 229
+              },
+              {
+                "name": "record_result",
+                "calls": 1930,
+                "selfMs": 209
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 965,
+                "selfMs": 170
+              },
+              {
+                "name": "enforce",
+                "calls": 24035,
+                "selfMs": 162
+              },
+              {
+                "name": "cmp",
+                "calls": 11490,
+                "selfMs": 159
+              },
+              {
+                "name": "mulq",
+                "calls": 8685,
+                "selfMs": 150
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1930,
+                "selfMs": 147
+              },
+              {
+                "name": "read_state",
+                "calls": 1930,
+                "selfMs": 125
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 965,
+                "selfMs": 67
+              },
+              {
+                "name": "compute_state",
+                "calls": 3860,
+                "selfMs": 56
+              },
+              {
+                "name": "divq",
+                "calls": 1930,
+                "selfMs": 31
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 965,
+                "selfMs": 19
+              },
+              {
+                "name": "decision_time",
+                "calls": 1930,
+                "selfMs": 12
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 4735,
+                "selfMs": 12
+              }
+            ],
+            "certifiedTailCount": 957,
+            "within30s": 957,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 35,
+            "commitP95Ms": 1880,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 1912,
+              "cashDebits": 1912,
+              "totalDebitedUsd": 19120,
+              "freeUsd": 180880,
+              "repeatOwners": 912,
+              "distribution": {
+                "1": 88,
+                "2": 912
+              }
+            }
+          },
+          {
+            "number": 3,
+            "purchased": 928,
+            "financialP95Ms": {
+              "reserveMs": 6.962,
+              "settleMs": 6.949,
+              "constraintsMs": 9.264,
+              "commitMs": 1.043
+            },
+            "functions": [
+              {
+                "name": "compute_state_at",
+                "calls": 5616,
+                "selfMs": 2894
+              },
+              {
+                "name": "valid_q",
+                "calls": 68613,
+                "selfMs": 1445
+              },
+              {
+                "name": "research_tail_valid",
+                "calls": 936,
+                "selfMs": 990
+              },
+              {
+                "name": "expected_journal",
+                "calls": 1872,
+                "selfMs": 887
+              },
+              {
+                "name": "q",
+                "calls": 230274,
+                "selfMs": 778
+              },
+              {
+                "name": "subq",
+                "calls": 20592,
+                "selfMs": 712
+              },
+              {
+                "name": "nonnegative",
+                "calls": 35853,
+                "selfMs": 701
+              },
+              {
+                "name": "addq",
+                "calls": 25272,
+                "selfMs": 621
+              },
+              {
+                "name": "positive",
+                "calls": 28080,
+                "selfMs": 557
+              },
+              {
+                "name": "portfolio_note_tail_change",
+                "calls": 23314,
+                "selfMs": 411
+              },
+              {
+                "name": "settle",
+                "calls": 936,
+                "selfMs": 388
+              },
+              {
+                "name": "negq",
+                "calls": 31824,
+                "selfMs": 387
+              },
+              {
+                "name": "event_time",
+                "calls": 3744,
+                "selfMs": 366
+              },
+              {
+                "name": "snapshot",
+                "calls": 1872,
+                "selfMs": 314
+              },
+              {
+                "name": "portfolio_tail_identity",
+                "calls": 3744,
+                "selfMs": 297
+              },
+              {
+                "name": "shape",
+                "calls": 4680,
+                "selfMs": 294
+              },
+              {
+                "name": "keys",
+                "calls": 6552,
+                "selfMs": 293
+              },
+              {
+                "name": "reserve",
+                "calls": 936,
+                "selfMs": 270
+              },
+              {
+                "name": "record_result",
+                "calls": 1872,
+                "selfMs": 205
+              },
+              {
+                "name": "portfolio_finish_tail",
+                "calls": 936,
+                "selfMs": 170
+              },
+              {
+                "name": "cmp",
+                "calls": 11146,
+                "selfMs": 159
+              },
+              {
+                "name": "enforce",
+                "calls": 23314,
+                "selfMs": 156
+              },
+              {
+                "name": "mulq",
+                "calls": 8424,
+                "selfMs": 147
+              },
+              {
+                "name": "portfolio_tail_enabled",
+                "calls": 1872,
+                "selfMs": 141
+              },
+              {
+                "name": "read_state",
+                "calls": 1872,
+                "selfMs": 123
+              },
+              {
+                "name": "portfolio_begin_tail",
+                "calls": 936,
+                "selfMs": 64
+              },
+              {
+                "name": "compute_state",
+                "calls": 3744,
+                "selfMs": 56
+              },
+              {
+                "name": "divq",
+                "calls": 1872,
+                "selfMs": 30
+              },
+              {
+                "name": "portfolio_require_tail_completion",
+                "calls": 936,
+                "selfMs": 22
+              },
+              {
+                "name": "scope_key_guard",
+                "calls": 5485,
+                "selfMs": 13
+              },
+              {
+                "name": "decision_time",
+                "calls": 1872,
+                "selfMs": 12
+              }
+            ],
+            "certifiedTailCount": 928,
+            "within30s": 928,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 64,
+            "commitP95Ms": 1885,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 2840,
+              "cashDebits": 2840,
+              "totalDebitedUsd": 28400,
+              "freeUsd": 171600,
+              "repeatOwners": 1000,
+              "distribution": {
+                "2": 160,
+                "3": 840
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "final": {
+      "purchases": 2840,
+      "cashDebits": 2840,
+      "totalDebitedUsd": 28400,
+      "freeUsd": 171600,
+      "repeatOwners": 1000,
+      "distribution": {
+        "2": 160,
+        "3": 840
+      }
+    },
+    "replayedAfterServerRestart": 2840
+  },
+  "native": {
+    "statePlan": "rational",
+    "originalArithmeticAudit": {
+      "accounts": 1000,
+      "snapshots": 6208
+    },
+    "profileFunctions": false,
+    "comparedStockSnapshots": 6208,
+    "subsequentInvalidChangeRejected": true,
+    "mode": "ladder",
+    "fullGraphAuditCount": 1000,
+    "twoMarkets": true,
+    "interruptedReservationRolledBack": true,
+    "seedHeadMs": 460,
+    "lateBookCommits": 0,
+    "commitBudgetMs": 25,
+    "profile": "retained-native-financial-core",
+    "server_version": "17.11",
+    "order": "least-served",
+    "cpu": "Apple M3",
+    "logicalCpus": 8,
+    "memoryBytes": 8589934592,
+    "writers": 8,
+    "databases": 8,
+    "maxPredicateLocks": 64,
+    "bookLifetimeMs": 2000,
+    "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+    "definitions": {
+      "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+      "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+      "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+      "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+      "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+      "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+      "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+      "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+      "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+    },
+    "cohorts": [
+      {
+        "subscribers": 1000,
+        "waves": [
+          {
+            "number": 1,
+            "purchased": 898,
+            "financialP95Ms": {
+              "reserveMs": 6.955,
+              "settleMs": 7.636,
+              "constraintsMs": 10.233,
+              "commitMs": 1.642
+            },
+            "certifiedTailCount": 898,
+            "within30s": 898,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 7,
+            "expiredBeforeTransaction": 95,
+            "commitP95Ms": 1898,
+            "lastCommitMs": 1977,
+            "audit": {
+              "purchases": 898,
+              "cashDebits": 898,
+              "totalDebitedUsd": 8980,
+              "freeUsd": 191020,
+              "repeatOwners": 0,
+              "distribution": {
+                "0": 102,
+                "1": 898
+              }
+            }
+          },
+          {
+            "number": 2,
+            "purchased": 896,
+            "financialP95Ms": {
+              "reserveMs": 6.996,
+              "settleMs": 7.241,
+              "constraintsMs": 9.54,
+              "commitMs": 1.371
+            },
+            "certifiedTailCount": 896,
+            "within30s": 896,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 96,
+            "commitP95Ms": 1893,
+            "lastCommitMs": 1975,
+            "audit": {
+              "purchases": 1794,
+              "cashDebits": 1794,
+              "totalDebitedUsd": 17940,
+              "freeUsd": 182060,
+              "repeatOwners": 794,
+              "distribution": {
+                "1": 206,
+                "2": 794
+              }
+            }
+          },
+          {
+            "number": 3,
+            "purchased": 810,
+            "financialP95Ms": {
+              "reserveMs": 8.02,
+              "settleMs": 7.586,
+              "constraintsMs": 10.487,
+              "commitMs": 1.316
+            },
+            "certifiedTailCount": 810,
+            "within30s": 810,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 182,
+            "commitP95Ms": 1891,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 2604,
+              "cashDebits": 2604,
+              "totalDebitedUsd": 26040,
+              "freeUsd": 173960,
+              "repeatOwners": 1000,
+              "distribution": {
+                "2": 396,
+                "3": 604
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "final": {
+      "purchases": 2604,
+      "cashDebits": 2604,
+      "totalDebitedUsd": 26040,
+      "freeUsd": 173960,
+      "repeatOwners": 1000,
+      "distribution": {
+        "2": 396,
+        "3": 604
+      }
+    },
+    "replayedAfterServerRestart": 2604
+  },
+  "control": {
+    "statePlan": "sealed",
+    "profileFunctions": false,
+    "comparedStockSnapshots": 5608,
+    "subsequentInvalidChangeRejected": true,
+    "mode": "ladder",
+    "fullGraphAuditCount": 1000,
+    "twoMarkets": true,
+    "interruptedReservationRolledBack": true,
+    "seedHeadMs": 482,
+    "lateBookCommits": 0,
+    "commitBudgetMs": 25,
+    "profile": "retained-native-financial-core",
+    "server_version": "17.11",
+    "order": "least-served",
+    "cpu": "Apple M3",
+    "logicalCpus": 8,
+    "memoryBytes": 8589934592,
+    "writers": 8,
+    "databases": 8,
+    "maxPredicateLocks": 64,
+    "bookLifetimeMs": 2000,
+    "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+    "definitions": {
+      "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+      "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+      "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+      "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+      "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+      "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+      "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+      "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+    },
+    "cohorts": [
+      {
+        "subscribers": 1000,
+        "waves": [
+          {
+            "number": 1,
+            "purchased": 819,
+            "financialP95Ms": {
+              "reserveMs": 7.708,
+              "settleMs": 9.166,
+              "constraintsMs": 10.746,
+              "commitMs": 1.476
+            },
+            "certifiedTailCount": 819,
+            "within30s": 819,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 173,
+            "commitP95Ms": 1889,
+            "lastCommitMs": 1976,
+            "audit": {
+              "purchases": 819,
+              "cashDebits": 819,
+              "totalDebitedUsd": 8190,
+              "freeUsd": 191810,
+              "repeatOwners": 0,
+              "distribution": {
+                "0": 181,
+                "1": 819
+              }
+            }
+          },
+          {
+            "number": 2,
+            "purchased": 784,
+            "financialP95Ms": {
+              "reserveMs": 8.358,
+              "settleMs": 8.231,
+              "constraintsMs": 10.207,
+              "commitMs": 1.665
+            },
+            "certifiedTailCount": 784,
+            "within30s": 784,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 208,
+            "commitP95Ms": 1887,
+            "lastCommitMs": 1973,
+            "audit": {
+              "purchases": 1603,
+              "cashDebits": 1603,
+              "totalDebitedUsd": 16030,
+              "freeUsd": 183970,
+              "repeatOwners": 603,
+              "distribution": {
+                "1": 397,
+                "2": 603
+              }
+            }
+          },
+          {
+            "number": 3,
+            "purchased": 701,
+            "financialP95Ms": {
+              "reserveMs": 10.47,
+              "settleMs": 10.339,
+              "constraintsMs": 12.578,
+              "commitMs": 1.817
+            },
+            "certifiedTailCount": 701,
+            "within30s": 701,
+            "lateBookCommits": 0,
+            "serializationRetries": 0,
+            "serializationExpired": 0,
+            "expiredDuringTransaction": 8,
+            "expiredBeforeTransaction": 291,
+            "commitP95Ms": 1890,
+            "lastCommitMs": 1974,
+            "audit": {
+              "purchases": 2304,
+              "cashDebits": 2304,
+              "totalDebitedUsd": 23040,
+              "freeUsd": 176960,
+              "repeatOwners": 1000,
+              "distribution": {
+                "2": 696,
+                "3": 304
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "final": {
+      "purchases": 2304,
+      "cashDebits": 2304,
+      "totalDebitedUsd": 23040,
+      "freeUsd": 176960,
+      "repeatOwners": 1000,
+      "distribution": {
+        "2": 696,
+        "3": 304
+      }
+    },
+    "replayedAfterServerRestart": 2304
+  },
+  "files": {
+    "polygon-retained-portfolio-load.mjs": "13c60ee9d7aa467dbb8ea1cd8d846d3f21ff48749282ca9762e33a2e21a870a0",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-bound-arithmetic.sql": "8707fc0034cf9eb9f68baae2abd75e15304a31709631700db680a5a3f1e97209"
+  }
+}
