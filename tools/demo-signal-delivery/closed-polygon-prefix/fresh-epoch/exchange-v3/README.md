@@ -210,3 +210,18 @@ containing the retained-portfolio workload and its Node dependencies. Use
 `--native-rational` with that stage script for the last row, then run
 `polygon-retained-portfolio-load.mjs POSTGRES_BIN 100,1000 3 atomic 16 least-served ladder 16`
 from the staged root with `CCT_PM_PORTFOLIO_TWO_MARKETS=1`.
+
+### Predecessor check at a long queue
+
+With native arithmetic, live signal 57823 delivered one book to both
+accounts 12.60 s from the source. Both writes timed out in the
+predecessor check. There were about 19,792 unfinished jobs per account.
+Neither account recorded a purchase, new position or cash debit.
+
+`receipt-indexed-predecessors.sql` separates job expiry, pending leases,
+earlier admissions and financial intents into indexed lookups. The
+original blocking conditions and archive exception are retained. The
+closed migration compared 16 scoped historical inputs. The original
+checks took 5,494.72 ms combined, and the indexed checks took 354.41 ms.
+These samples were taken outside a live pin. The exact active-window
+condition was independently reviewed and is still used at runtime.
