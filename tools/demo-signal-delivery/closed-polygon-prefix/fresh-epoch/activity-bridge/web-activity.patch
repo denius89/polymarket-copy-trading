@@ -1,0 +1,135 @@
+--- a/src/PaperActivity.tsx
++++ b/src/PaperActivity.tsx
+@@ -1,7 +1,8 @@
+ import React, {useEffect,useState} from 'react';
+ import {Button,Notice} from '@cct/ui';
+ import {Link,useLocation} from 'react-router-dom';
+-import {ApiError,readPaperActivity,type Locale,type PaperActivityResponse,type PaperActivitySkipReason} from './api';
++import {ApiError,api,getSelectedLoginId,readPaperActivity,type Locale,type PaperActivityResponse,type PaperActivitySkipReason} from './api';
++import {decodeClosedPairRecent,isClosedPairSession,unarchivedPurchases,type ClosedPairPurchase} from './closedPairRecent';
+ import {marketTitle,outcomeLabel} from './positionLabels';
+ import {amount} from './BuyFinancialSummary';
+ import {MarketHeading} from './MarketHeading';
+@@ -158,9 +159,49 @@
+     };
+   },[sessionId,refresh]);
+
++  const showClosedPair=import.meta.env.VITE_SHADOW_CLOSED_PAIR_ACTIVITY==='1'&&personalOnly&&!limitless
++    &&sessionId!==undefined&&isClosedPairSession(sessionId);
++  const recentLogin=showClosedPair?getSelectedLoginId():null;
++  const [recentRead,setRecentRead]=useState<{
++    sessionId:string;loginId:string;items:ClosedPairPurchase[];failed:boolean;
++  }|null>(null);
++  useEffect(()=>{
++    if(!showClosedPair||!sessionId||!recentLogin)return;
++    const activeSession=sessionId;
++    const activeLogin=recentLogin;
++    const controller=new AbortController();
++    let loading=false;
++    async function loadRecent(){
++      if(loading||document.hidden)return;
++      loading=true;
++      try{
++        const {data:response}=await api<unknown>(
++          `/api/sessions/${activeSession}/activity/recent-confirmed?requestSchemaVersion=v1`,
++          {},{signal:controller.signal,loginId:activeLogin});
++        const decoded=decodeClosedPairRecent(response,activeSession);
++        if(decoded===null)throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
++        if(!controller.signal.aborted&&getSelectedLoginId()===activeLogin)
++          setRecentRead({sessionId:activeSession,loginId:activeLogin,items:decoded.recentConfirmed,failed:false});
++      }catch{
++        if(!controller.signal.aborted&&getSelectedLoginId()===activeLogin)
++          setRecentRead({sessionId:activeSession,loginId:activeLogin,items:[],failed:true});
++      }finally{loading=false;}
++    }
++    void loadRecent();
++    const interval=window.setInterval(loadRecent,30000);
++    document.addEventListener('visibilitychange',loadRecent);
++    return()=>{
++      controller.abort();
++      window.clearInterval(interval);
++      document.removeEventListener('visibilitychange',loadRecent);
++    };
++  },[showClosedPair,sessionId,recentLogin,refresh]);
++  const recent=showClosedPair&&recentRead&&recentRead.sessionId===sessionId&&recentRead.loginId===recentLogin?recentRead:null;
++
+   const networkPurchases=manualSessionId?[]:publicDemo.snapshot?.networkPurchases??[];
+   const {titles,activityCategories}=useActivityMarketMetadata(locale,
+-    demoEvents.length>0||networkPurchases.length>0||Boolean(publicDemo.snapshot?.settlements.length||publicDemo.snapshot?.sales.length)||(data?.items.some(item=>Boolean(item.trade.marketTitle))??false));
++    demoEvents.length>0||networkPurchases.length>0||Boolean(publicDemo.snapshot?.settlements.length||publicDemo.snapshot?.sales.length)||(data?.items.some(item=>Boolean(item.trade.marketTitle))??false)
++      ||(recent?.items.some(item=>Boolean(item.marketTitle))??false));
+   const status=data?.observation.status;
+   const coverageGap=data?.observation.coverageGap;
+   const session=data?.session;
+@@ -178,7 +219,7 @@
+     source:{kind:'session'; event:SessionEvent}|{kind:'demo'; event:PublicDemoEvent}|
+       {kind:'close'; event:PublicDemoSettlement|PublicDemoSale}|{kind:'manual';event:ManualSale}|
+       {kind:'network';event:NetworkPurchase}|{kind:'personal-settlement';event:PersonalSettlement}|
+-      {kind:'personal-limitless';event:LimitlessActivity}|{kind:'personal-limitless-skip';event:LimitlessSkippedActivity};
++      {kind:'recent-confirmed';event:ClosedPairPurchase}|{kind:'personal-limitless';event:LimitlessActivity}|{kind:'personal-limitless-skip';event:LimitlessSkippedActivity};
+   };
+   const rows:ActivityRow[]=(data?.items??[]).map(item=>({
+     id:item.activityId, venue:item.source.venueCode,
+@@ -188,6 +229,11 @@
+     title:item.trade.marketTitle,condition:item.trade.conditionId,outcome:item.trade.outcome,buy:item.trade.side==='BUY',
+     source:{kind:'session',event:item},
+   }));
++  for(const event of unarchivedPurchases(data?.items??[],recent?.items??[])){
++    rows.push({id:'recent-'+event.executionId,venue:'polymarket',at:event.settledAt,status:'filled',
++      name:traderName??tx('Личная демо-сессия','Personal demo session'),title:event.marketTitle,
++      condition:event.conditionId,outcome:event.outcome,buy:true,source:{kind:'recent-confirmed',event}});
++  }
+   for(const event of demoEvents){
+     rows.push({id:'demo-'+event.venue+'-'+event.id,venue:event.venue,at:new Date(event.at*1000).toISOString(),
+       status:event.reason?'skipped':'filled',name:event.trader,title:event.market,condition:event.condition??null,
+@@ -263,6 +309,9 @@
+   return <>
+     {settlementRead?.sessionId===settlementSessionId&&settlementRead?.failed&&<p role="status" className="web-meta">
+       {tx('Не удалось обновить выплаты.','Could not refresh payouts.')}
++    </p>}
++    {recent?.failed&&<p role="status" className="web-meta">
++      {tx('Не удалось обновить подтверждённые покупки.','Could not refresh confirmed purchases.')}
+     </p>}
+     {manualUnavailable&&<p role="status" className="web-meta">
+       {tx('Не удалось загрузить ручные продажи.','Could not load manual sales.')}
+@@ -338,6 +387,7 @@
+               const manual=row.source.kind==='manual'?row.source.event:null;
+               const personalSettlement=row.source.kind==='personal-settlement'?row.source.event:null;
+               const network=row.source.kind==='network'?row.source.event:null;
++              const confirmed=row.source.kind==='recent-confirmed'?row.source.event:null;
+               const limitlessBuy=row.source.kind==='personal-limitless'?row.source.event:null;
+               const limitlessSkip=row.source.kind==='personal-limitless-skip'?row.source.event:null;
+               const saleLabel=manual?tx('Продано вручную','Sold manually'):settlement?.kind==='sale'&&settlement.remaining>0
+@@ -355,7 +405,8 @@
+               const observedBuyWithoutTitle=!title&&row.buy&&decision?.status==='skipped'&&decision.detailCode==='copy_decision_unavailable';
+               const fallbackTitle=personalSettlement?tx('Расчёт рынка','Market settlement'):manual?tx('Ручная продажа','Manual sale'):
+                 observedSaleWithoutTitle?tx('Продажа трейдера','Trader sale'):
+-                  observedBuyWithoutTitle?tx('Покупка трейдера','Trader buy'):tx('Рынок не подтверждён','Market unverified');
++                  observedBuyWithoutTitle?tx('Покупка трейдера','Trader buy'):
++                    confirmed?tx('Виртуальная покупка','Virtual purchase'):tx('Рынок не подтверждён','Market unverified');
+               const hasDetails=!decision||decision.status!=='pending'||decision.copy.reservedCash!==null;
+               return <li key={row.id}>
+                 <div className="web-history-detail">
+@@ -373,6 +424,7 @@
+                     {row.outcome&&<span>{tx('Исход','Outcome')} <strong>{outcomeLabel(row.outcome,locale)}</strong></span>}
+                     <time dateTime={row.at}>{time.format(new Date(row.at))}</time>
+                     <span className="web-trader-badge" data-status={row.status==='reverted'?'skipped':row.status}>{label}</span>
++                    {confirmed&&<span>{tx('Списано','Debited')} <strong>{amount(confirmed.cashDebited,locale,2)} USD</strong></span>}
+                     {limitlessBuy&&row.status==='filled'&&<span>{tx('Списано','Debited')} <strong>{amount({n:limitlessBuy.debitMicros,d:'1000000'},locale,2)} USD</strong></span>}
+                     {settlement&&<span>{tx('Итоговый PnL','Realized PnL')} <strong className={pnlClass}>{pnlMoney.format(settlement.pnl/1e6)} USD</strong></span>}
+                     {personalSettlement&&<span>{tx('Итоговый PnL','Realized PnL')} <strong>{signedMoney(personalSettlement.pnl,locale)}</strong></span>}
+@@ -384,7 +436,13 @@
+                   </div>
+                 </div>
+                 <div id={detailsId} className="web-paper-activity-explanation" hidden={!isExpanded}>
+-                  {limitlessSkip?<p className="web-meta">{tx(...limitlessReasons[limitlessSkip.reason])}</p>:limitlessBuy?(row.status==='reverted'?<p className="web-meta">{tx('Резерв возвращён в доступный баланс.','The reserve was released to the available balance.')}</p>:
++                  {confirmed?<dl className="web-position-metrics web-buy-facts">
++                      <div><dt>{tx('Долей','Shares')}</dt><dd>{amount(confirmed.quantity,locale,6)}</dd></div>
++                      <div><dt>{tx('Сумма покупки','Purchase amount')}</dt><dd>{amount(confirmed.notional,locale,2)} USD</dd></div>
++                      <div><dt>{tx('Денежная комиссия','Cash fee')}</dt><dd>{amount(confirmed.cashFee,locale,2)} USD</dd></div>
++                      {confirmed.quantityFee.n!=='0'&&<div><dt>{tx('Комиссия в долях','Fee in shares')}</dt>
++                        <dd>{amount(confirmed.quantityFee,locale,6)}</dd></div>}
++                    </dl>:limitlessSkip?<p className="web-meta">{tx(...limitlessReasons[limitlessSkip.reason])}</p>:limitlessBuy?(row.status==='reverted'?<p className="web-meta">{tx('Резерв возвращён в доступный баланс.','The reserve was released to the available balance.')}</p>:
+                     <dl className="web-position-metrics web-buy-facts">
+                       <div><dt>{row.status==='pending'?tx('Долей ожидает подтверждения','Shares awaiting confirmation'):tx('Долей','Shares')}</dt>
+                         <dd>{amount({n:limitlessBuy.quantityMicros,d:'1000000'},locale,6)}</dd></div>

@@ -1,0 +1,139 @@
+--- a/apps/api/src/completion/contracts.ts
++++ b/apps/api/src/completion/contracts.ts
+@@ -3,5 +3,26 @@
+ import {StorageRecordUnavailable} from '../storage/transaction.ts';
+ export interface CompleteEmptyRequest {requestSchemaVersion:'v1';clientCommandId:string;expectedSessionVersion:string}
++export type TradedCompletionOperation = {kind:'complete-traded';sessionId:string;body:unknown};
+ export type CompletionOperation = {kind:'complete-empty';sessionId:string;body:unknown}|{kind:'completion-result';clientCommandId:string};
++export function parseCompleteTradedRequest(value:unknown){
++  const v=exactObject(value,['requestSchemaVersion','clientCommandId','expectedSessionVersion','expectedSlotGeneration','clearanceId']);
++  if(v.requestSchemaVersion!=='v1'||!uuid(v.clientCommandId)||!uuid(v.clearanceId)||
++    !positiveVersion(v.expectedSessionVersion)||v.expectedSessionVersion==='1'||
++    !positiveVersion(v.expectedSlotGeneration)||BigInt(v.expectedSlotGeneration)===9223372036854775807n)throw new InputError();
++  return {clientCommandId:v.clientCommandId,clearanceId:v.clearanceId,
++    expectedSessionVersion:v.expectedSessionVersion,expectedSlotGeneration:v.expectedSlotGeneration};
++}
++
++export function decodeTradedCompletion(value:unknown,sessionId:string,request:ReturnType<typeof parseCompleteTradedRequest>){
++  try{
++    const r=exactObject(value,['http','status','sessionId','clientCommandId','snapshotId',
++      'sessionVersion','snapshotVersion','releasedSlotGeneration','completedAt']);
++    if(r.http!==200||r.status!=='committed'||r.sessionId!==sessionId||r.clientCommandId!==request.clientCommandId||
++      !uuid(r.snapshotId)||r.sessionVersion!==request.expectedSessionVersion||r.snapshotVersion!==r.sessionVersion||
++      r.releasedSlotGeneration!==String(BigInt(request.expectedSlotGeneration)+1n)||!timestamp(r.completedAt))throw Error();
++    const {http,...result}=r;
++    return {schemaVersion:'paper-traded-completion-v1',...result};
++  }catch{throw new StorageRecordUnavailable();}
++}
+ export function parseCompleteEmptyRequest(value:unknown):CompleteEmptyRequest {
+   const v=exactObject(value,['requestSchemaVersion','clientCommandId','expectedSessionVersion']);
+--- a/apps/api/src/completion/service.ts
++++ b/apps/api/src/completion/service.ts
+@@ -1,8 +1,29 @@
+ import type {Pool} from 'pg';
+ import {InputError,uuid} from '../http/input.ts';
+-import {withPolygonTransaction,RpcRefusal,StorageRecordUnavailable} from '../storage/transaction.ts';
+-import {parseCompleteEmptyRequest,decodeCompletion} from './contracts.ts';
+-import type {CompletionOperation} from './contracts.ts';
++import {withPolygonTransaction,RpcRefusal,StorageRecordUnavailable,StorageUnavailable} from '../storage/transaction.ts';
++import {parseCompleteEmptyRequest,decodeCompletion,parseCompleteTradedRequest,decodeTradedCompletion} from './contracts.ts';
++import type {CompletionOperation,TradedCompletionOperation} from './contracts.ts';
+ const error=(status:number,reasonCode:string)=>({status,body:{reasonCode,reasonDetails:[{code:reasonCode,params:{}}],nextAction:reasonCode.startsWith('AUTH_')?'authenticate':null,nextActionParams:{}}});
++export async function executeTradedCompletion(pool:Pick<Pool,'connect'>,auth:{login_id:string;cookie_digest:string},op:TradedCompletionOperation,started:number){
++  let clientCommandId:string|undefined;
++  try{
++    const request=parseCompleteTradedRequest(op.body);
++    if(!uuid(op.sessionId))throw new InputError();
++    clientCommandId=request.clientCommandId;
++    return await withPolygonTransaction(pool,'single-command',async tx=>{
++      const reply=await tx.call('complete_traded_demo_v1',{auth,session_id:op.sessionId,
++        client_command_id:request.clientCommandId,clearance_id:request.clearanceId,
++        expected_session_version:request.expectedSessionVersion,expected_slot_generation:request.expectedSlotGeneration});
++      return {status:200,body:decodeTradedCompletion(reply,op.sessionId,request)};
++    },started);
++  }catch(e){
++    if(e instanceof InputError)return error(e.status,e.reasonCode);
++    if(e instanceof RpcRefusal)return error(e.response.http,e.response.reason as string);
++    if(e instanceof StorageRecordUnavailable)return error(503,'RECORD_UNAVAILABLE');
++    if(e instanceof StorageUnavailable&&e.outcome==='unknown'&&clientCommandId)
++      return {status:503,body:{schemaVersion:'paper-traded-completion-v1',status:'unknown',clientCommandId}};
++    return error(503,'SERVICE_UNAVAILABLE');
++  }
++}
+ export async function executeCompletion(pool:Pick<Pool,'connect'>,auth:{login_id:string;cookie_digest:string},op:CompletionOperation,started:number){
+   let clientCommandId:string|undefined,sessionId:string|null=null;
+--- a/apps/api/src/http/handler.ts
++++ b/apps/api/src/http/handler.ts
+@@ -55,4 +55,6 @@
+     if(query)throw new InputError();
+     const parsed=parseCommandJson(body);
++    const completeTraded=/^\/api\/sessions\/([^/]+)\/complete-traded$/.exec(path);
++    if(method==='POST'&&completeTraded)return {kind:'complete-traded',sessionId:pathId(completeTraded[1]),body:parsed};
+     const complete=/^\/api\/sessions\/([^/]+)\/complete-empty$/.exec(path);
+     if(method==='POST'&&complete)return {kind:'complete-empty',sessionId:pathId(complete[1]),body:parseCompleteEmptyRequest(parsed)};
+--- a/apps/api/src/live-buy/reader.ts
++++ b/apps/api/src/live-buy/reader.ts
+@@ -93,4 +93,6 @@
+     const financial=decodeFinancialPointer(pointer,expectedId);
+     const c=decodeLiveBuyContext(context,financial.sessionId),summary=c.summary;
++    if(summary.lifecycle==='completed' && (expectedId===null || financial.financial.reservedCash.n!=='0'
++      || financial.financial.positions.some(position=>position.quantity.n!=='0' || position.reserved.n!=='0' || position.cost.n!=='0')))bad();
+     if(summary.updatedAt!==financial.asOf)bad();
+     for(const k of ['sessionId','sessionVersion','snapshotVersion','asOf','ianaTimezone'])if(summary[k]!==v[k])bad();
+--- a/apps/api/src/paper/responses.ts
++++ b/apps/api/src/paper/responses.ts
+@@ -182,5 +182,5 @@
+   const c=record(value,{summary:v=>!!v&&typeof v==='object',settings:v=>!!v&&typeof v==='object'});
+   const s=record(c.summary,{...fields('sessionId venueId catalogSourceId traderId traderRevisionId settingsRevisionId',uuid),mode:one('paper'),traderDisplayName:str,
+-    dataOrigin:one('public_api'),lifecycle:one('active'),controlState:one('paper_copying'),contentState:one('HAS_ACTIVITY'),coverageState:one('trade_data_unvalued'),
++    dataOrigin:one('public_api'),lifecycle:one('active','completed'),controlState:one('paper_copying'),contentState:one('HAS_ACTIVITY'),coverageState:one('trade_data_unvalued'),
+     ...fields('sessionVersion snapshotVersion',positiveVersion),...fields('asOf startedAt evaluationDeadlineAt createdAt updatedAt',timestamp),ianaTimezone:str,
+     deadlineCalculationVersion:one('paper-evaluation-deadline-v1'),timezoneDatabaseVersion:str});
+--- a/apps/api/src/paper/service.ts
++++ b/apps/api/src/paper/service.ts
+@@ -3,6 +3,6 @@
+ import { resolveAuthorizedSnapshot, BoundaryError } from '../real-demo/resolve.mjs';
+ import type { parseResolveRequest } from '../real-demo/resolve.mjs';
+-import {executeCompletion} from '../completion/service.ts';
+-import type {CompletionOperation} from '../completion/contracts.ts';
++import {executeCompletion,executeTradedCompletion} from '../completion/service.ts';
++import type {CompletionOperation,TradedCompletionOperation} from '../completion/contracts.ts';
+ import {decodeActivityBuy} from '../activity-live/reader.ts';
+ import type {ActivityRequest} from '../activity-live/reader.ts';
+@@ -29,5 +29,5 @@
+ export interface TrustedUserProof {login_id: string; cookie_digest: string}
+ export interface ApiReply {status: number; body: Record<string, unknown>}
+-export type PaperOperation = CompletionOperation
++export type PaperOperation = CompletionOperation | TradedCompletionOperation
+   | {kind:'identity'}
+   | {kind:'activity-live';request:ActivityRequest}
+@@ -66,4 +66,5 @@
+   }
+   async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
++    if(operation.kind==='complete-traded')return executeTradedCompletion(this.pool,auth,operation,executionStartedAt);
+     if(operation.kind==='complete-empty'||operation.kind==='completion-result')return executeCompletion(this.pool,auth,operation,executionStartedAt);
+     let reference:Record<string,unknown>|undefined;
+--- a/apps/api/src/storage/transaction.ts
++++ b/apps/api/src/storage/transaction.ts
+@@ -6,5 +6,5 @@
+ const functions = ['personal_settlement_activity_v1', 'current_identity', 'real_trader_resolve', 'catalog_read', 'c04_save', 'c05_validate', 'c06_prepare',
+   'c06_finish', 'q03_draft', 'q04_session', 'buy_session_read_v1', 'limitless_buy_read_v1', 'limitless_buy_read_v2', 'buy_activity_read_v1', 'live_buy_reserve_v1', 'live_buy_settle_v1', 'live_buy_lookup_v1', 'q05_command', 'activity_read_live_v1', 'complete_empty_v1', 'complete_empty_lookup_v1'] as const;
+-export type PolygonFunction = typeof functions[number];
++export type PolygonFunction = typeof functions[number] | 'complete_traded_demo_v1';
+ export type TransactionMode = 'read' | 'command' | 'single-command';
+ export type RpcValue = Record<string, unknown> & {http: number};
+@@ -30,5 +30,5 @@
+   AUTH_REQUIRED: 401, AUTH_EXPIRED: 401, AUTH_REVOKED: 401, ACCESS_DENIED: 403,
+   RESOURCE_NOT_FOUND: 404, INVALID_REQUEST: 400, KEY_REUSE_CONFLICT: 409, ADMISSION_UNAVAILABLE: 409,
+-  VERSION_CONFLICT: 409, DRAFT_USED: 409, DRAFT_EXPIRED: 409,
++  VERSION_CONFLICT: 409, SESSION_NOT_SETTLED: 409, DRAFT_USED: 409, DRAFT_EXPIRED: 409,
+   SERVICE_UNAVAILABLE: 503, RECORD_UNAVAILABLE: 503,
+ };
+@@ -105,5 +105,6 @@
+       const tx: PolygonTransaction = {
+         call: async (name, input) => {
+-          if (!acceptingCalls || !(functions as readonly string[]).includes(name) ||
++          const allowed = name === 'complete_traded_demo_v1' ? mode === 'single-command' : (functions as readonly string[]).includes(name);
++          if (!acceptingCalls || !allowed ||
+               (['live_buy_reserve_v1', 'live_buy_settle_v1'].includes(name) && mode !== 'single-command') ||
+               (mode === 'read' && ['c04_save', 'c05_validate', 'c06_prepare', 'c06_finish', 'complete_empty_v1', 'live_buy_reserve_v1', 'live_buy_settle_v1'].includes(name))) {
