@@ -15,17 +15,21 @@ BEGIN
  OR (SELECT count(DISTINCT user_id) FROM polygon.paper_sessions)<>2
  OR NOT EXISTS (SELECT FROM polygon_prefix_replay.fresh_epoch_installation cfg
        JOIN polygon_prefix_replay.dedicated_signal_window w ON (w.singleton,w.cluster_id)=(cfg.singleton,cfg.cluster_id)
-       JOIN polygon_prefix_replay.dedicated_signal_pin pin ON pin.singleton=w.singleton
-       JOIN polygon_prefix_replay.fresh_epoch_signals es ON es.signal_id=pin.signal_id
-       JOIN polygon_prefix_replay.fresh_source_epochs e ON (e.id,e.wallet,e.source_run)=(es.epoch_id,es.wallet,es.source_run)
+       JOIN polygon_prefix_replay.fresh_source_epochs e ON e.singleton=w.singleton
        WHERE cfg.cluster_id=current_setting('polygon_prefix_replay.recent_buys_system')
-         AND clock_timestamp()>=w.until_at)
+         AND clock_timestamp()>=w.until_at
+         AND (EXISTS (SELECT FROM polygon_prefix_replay.dedicated_signal_pin pin
+                      JOIN polygon_prefix_replay.fresh_epoch_signals es ON es.signal_id=pin.signal_id
+                      WHERE pin.singleton=w.singleton
+                        AND (es.epoch_id,es.wallet,es.source_run)=(e.id,e.wallet,e.source_run))
+              OR (NOT EXISTS (SELECT FROM polygon_prefix_replay.dedicated_signal_pin)
+                  AND NOT EXISTS (SELECT FROM polygon_prefix_replay.fresh_epoch_signals es WHERE es.epoch_id=e.id))))
  OR EXISTS (SELECT FROM pg_roles role WHERE role.rolcanlogin AND role.oid IN (
         SELECT publisher_oid FROM polygon_prefix_replay.fresh_epoch_installation
         UNION ALL SELECT writer_oid FROM polygon_live_activity.assignments
         UNION ALL SELECT issuer_oid FROM polygon_buy.issuer_scopes))
  OR EXISTS (SELECT FROM demo_delivery.jobs j WHERE j.finished_at IS NULL AND j.lease_until>clock_timestamp())
- THEN RAISE EXCEPTION 'A closed and pinned dedicated Polygon epoch is required' USING ERRCODE='42501'; END IF;
+ THEN RAISE EXCEPTION 'A closed dedicated Polygon epoch with reconciled signal state is required' USING ERRCODE='42501'; END IF;
 END $guard$;
 
 -- Keep stock auth and account validation. polygon.guard() takes shared row
