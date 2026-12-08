@@ -1,0 +1,325 @@
+--- a/apps/api/src/http/handler.ts
++++ b/apps/api/src/http/handler.ts
+@@ -7,6 +7,7 @@
+ import { parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+ import {parseCompleteEmptyRequest} from '../completion/contracts.ts';
+ import {parseActivityQuery} from '../activity-live/reader.ts';
++import {dedicatedActivitySession} from '../activity-live/dedicated-recent.ts';
+ import { apiError } from '../paper/service.ts';
+ import type { PaperService, PaperOperation, ApiReply } from '../paper/service.ts';
+ import { c04Request, c05Request, c06Request } from '../paper/requests.ts';
+@@ -34,6 +35,11 @@
+     if(card)return {kind:'catalog-card',request:parseCardRequest(card[1],card[2],query)};
+     const settlement=/^\/api\/sessions\/([^/]+)\/settlements$/.exec(path);
+     if(settlement)return {kind:'settlement-activity',request:parseActivityQuery(settlement[1],query)};
++    const recent=/^\/api\/sessions\/([^/]+)\/activity\/recent-confirmed$/.exec(path);
++    if(recent){
++      parseQuery(query,['requestSchemaVersion']);
++      return {kind:'dedicated-recent-activity',sessionId:dedicatedActivitySession(recent[1])};
++    }
+     const activity=/^\/api\/sessions\/([^/]+)\/activity$/.exec(path);
+     if(activity)return {kind:'activity-live',request:parseActivityQuery(activity[1],query)};
+     const completion=/^\/api\/session-completions\/([^/]+)$/.exec(path);
+--- a/apps/api/src/paper/service.ts
++++ b/apps/api/src/paper/service.ts
+@@ -6,6 +6,8 @@
+ import type {CompletionOperation} from '../completion/contracts.ts';
+ import {decodeActivityBuy} from '../activity-live/reader.ts';
+ import type {ActivityRequest} from '../activity-live/reader.ts';
++import {decodeDedicatedRecent} from '../activity-live/dedicated-recent.ts';
++import {readDedicatedRecent} from '../activity-live/dedicated-sidecar.ts';
+ import type { Pool } from 'pg';
+ import { performance } from 'node:perf_hooks';
+ import { exactObject, InputError, positiveVersion, uuid } from '../http/input.ts';
+@@ -30,6 +32,7 @@
+ export interface ApiReply {status: number; body: Record<string, unknown>}
+ export type PaperOperation = CompletionOperation
+   | {kind:'identity'}
++  | {kind:'dedicated-recent-activity';sessionId:string}
+   | {kind:'activity-live';request:ActivityRequest}
+   | {kind:'settlement-activity';request:ActivityRequest}
+   | {kind:'real-trader-resolve'; request:ReturnType<typeof parseResolveRequest>}
+@@ -57,11 +60,13 @@
+ }
+
+ export class PaperService {
++  private readonly dedicatedPool: Pick<Pool,'connect'>|undefined;
+   private readonly pool: Pick<Pool,'connect'>;
+   private readonly cursor: Awaited<ReturnType<typeof createCursorCodec>>;
+   private readonly calendar: CalendarProfile;
+   private readonly startEnabled: boolean;
+-  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean}) {
++  constructor(config: {pool:Pick<Pool,'connect'>; dedicatedPool?:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean}) {
++    this.dedicatedPool=config.dedicatedPool;
+     this.pool=config.pool;this.cursor=config.cursor;this.calendar=config.calendar;this.startEnabled=config.startEnabled;
+   }
+   async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
+@@ -70,6 +75,20 @@
+     let catalogVenueId:string|undefined;
+     const write=['save','validate','start'].includes(operation.kind);
+     try {
++      if(operation.kind==='dedicated-recent-activity') {
++        if(!this.dedicatedPool)throw new InputError(404,'RESOURCE_NOT_FOUND');
++        const {sessionId}=operation;
++        const ownerId=await withPolygonTransaction(this.pool,'read',async tx=>{
++          const current=identity(await tx.call('current_identity',{auth}));
++          const result=await tx.call('q04_session',{auth,session_id:sessionId});
++          const ownerScope=result.session as {summary?:{sessionId?:unknown;mode?:unknown}}|null;
++          if(result.http!==200||ownerScope?.summary?.sessionId!==sessionId||ownerScope.summary.mode!=='paper')
++            throw new StorageRecordUnavailable();
++          return current.user_id as string;
++        },executionStartedAt);
++        const result=await readDedicatedRecent(this.dedicatedPool,ownerId,sessionId,executionStartedAt);
++        return {status:200,body:decodeDedicatedRecent(result,sessionId)};
++      }
+       if(operation.kind==='public-trader-address') {
+         // Release the connection before asking the public venue for metadata.
+         await withPolygonTransaction(this.pool,'read',async tx=>{
+--- a/apps/api/src/runtime.ts
++++ b/apps/api/src/runtime.ts
+@@ -24,9 +24,12 @@
+
+ export async function startPaperRuntime(configPath:string) {
+   const c=exactObject(privateFile(configPath),['profile','origin','databaseUrl','credentialKeyFile','cursorKeyFile','calendarProfile','startEnabled','bindHost','port','ingress']);
+-  if(c.profile!=='polygon-paper-v1'||typeof c.origin!=='string'||typeof c.databaseUrl!=='string'||
++  if(!['polygon-paper-v1','polygon-paper-pair-activity-v1'].includes(c.profile as string)||typeof c.origin!=='string'||typeof c.databaseUrl!=='string'||
+     typeof c.credentialKeyFile!=='string'||typeof c.cursorKeyFile!=='string'||typeof c.startEnabled!=='boolean'||
+     !['127.0.0.1','0.0.0.0'].includes(c.bindHost as string)||!Number.isInteger(c.port)||(c.port as number)<1024||(c.port as number)>65535)throw new StorageUnavailable();
++  const dedicated=c.profile==='polygon-paper-pair-activity-v1';
++  if(dedicated && (c.startEnabled!==false || (c.ingress as {mode?:unknown})?.mode!=='gateway-monotonic-v1'))
++    throw new StorageUnavailable();
+   if((c.ingress as {mode?:unknown})?.mode!=='gateway-monotonic-v1')throw new StorageUnavailable();
+   const db=new URL(c.databaseUrl);if(!['postgres:','postgresql:'].includes(db.protocol))throw new StorageUnavailable();
+   const calendar=c.calendarProfile as CalendarProfile;assertCalendarProfile(calendar);
+@@ -65,18 +68,28 @@
+   const pool=new pg.Pool({connectionString:c.databaseUrl,max:2,connectionTimeoutMillis:5000,idleTimeoutMillis:10000,application_name:'shadow-polygon-paper-api'});
+   // A broken idle connection is discarded by pg. Never print driver messages containing connection data.
+   pool.on('error',()=>{});
+-  const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled});
++  const dedicatedPool=dedicated?new pg.Pool({
++    host:'/run/shadow-pm-pair-1208-b-activity',database:'shadow_v00',user:'polygon_pair_activity_reader',
++    password:'',ssl:false,max:2,connectionTimeoutMillis:1000,idleTimeoutMillis:5000,
++    application_name:'shadow-polygon-pair-activity',
++  }):undefined;
++  dedicatedPool?.on('error',()=>{});
++  const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled, ...(dedicatedPool?{dedicatedPool}:{})});
+   const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress});
+   const activityPaths=new Set(["/api/sessions/2d3c94e5-31f0-42fb-a93e-0b822f602cc1/activity", "/api/sessions/a43fb6ea-3855-4dc2-a43e-dfabad9887f1/activity"]);
++  const recentPaths=new Set(Array.from(activityPaths,path=>path+'/recent-confirmed'));
+   const server=createServer((req,res)=>{
+-    if(req.method!=='GET'||!activityPaths.has((req.url??'').split('?',1)[0])){res.writeHead(404);res.end();return;}
++    const allowed=dedicated?recentPaths:activityPaths;
++    if(req.method!=='GET'||!allowed.has((req.url??'').split('?',1)[0])){
++      res.writeHead(404,{'Cache-Control':'no-store'});res.end();return;
++    }
+     void handler(req,res).catch(()=>{if(!res.destroyed)res.destroy();});
+   });
+   server.headersTimeout=5000;server.requestTimeout=5000;server.keepAliveTimeout=5000;server.maxHeadersCount=64;
+   server.on('clientError',(_error,socket)=>{if(socket.writable)socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');});
+-  try {await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(18106,c.bindHost as string,()=>resolve());});}
+-  catch {await pool.end();throw new StorageUnavailable();}
+-  return {server,pool,async close(){await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await pool.end();}};
++  try {await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(dedicated?c.port as number:18106,c.bindHost as string,()=>resolve());});}
++  catch {await Promise.all([pool.end(),dedicatedPool?.end()]);throw new StorageUnavailable();}
++  return {server,pool,async close(){await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await Promise.all([pool.end(),dedicatedPool?.end()]);}};
+ }
+
+ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+--- a/gateway_core.py
++++ b/gateway_core.py
+@@ -35,6 +35,7 @@
+     ('GET', r'/api/sessions/current'),
+     ('GET', rf'/api/sessions/{UUID}'),
+     ('GET', rf'/api/sessions/{UUID}/activity'),
++    ('GET', r'/api/sessions/(?:2d3c94e5-31f0-42fb-a93e-0b822f602cc1|a43fb6ea-3855-4dc2-a43e-dfabad9887f1)/activity/recent-confirmed'),
+     ('GET', rf'/api/sessions/{UUID}/settlements'),
+     ('POST', rf'/api/sessions/{UUID}/complete-empty'),
+     ('GET', rf'/api/session-completions/{UUID}'),
+--- /dev/null
++++ b/apps/api/src/activity-live/dedicated-recent.ts
+@@ -0,0 +1,77 @@
++import {exactObject, InputError, positiveVersion, uuid, validUnicode} from '../http/input.ts';
++import {StorageRecordUnavailable} from '../storage/transaction.ts';
++
++const sessions = new Set([
++  '2d3c94e5-31f0-42fb-a93e-0b822f602cc1',
++  'a43fb6ea-3855-4dc2-a43e-dfabad9887f1',
++]);
++
++export function dedicatedActivitySession(value: string): string {
++  if (!sessions.has(value)) throw new InputError(404, 'RESOURCE_NOT_FOUND');
++  return value;
++}
++
++function quantity(value: unknown): boolean {
++  const {n, d} = exactObject(value, ['n', 'd']);
++  return typeof n === 'string' && /^(?:0|[1-9][0-9]{0,255})$/.test(n)
++    && typeof d === 'string' && /^[1-9][0-9]{0,255}$/.test(d);
++}
++
++function label(value: unknown, limit: number): boolean {
++  return typeof value === 'string' && validUnicode(value)
++    && value.trim().length > 0 && [...value].length <= limit && !/\p{Cc}/u.test(value);
++}
++
++function timestamp(value: unknown): boolean {
++  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
++    && new Date(value).toISOString() === value;
++}
++
++function decodeAccount(value: unknown): Record<string, unknown> {
++  const account=exactObject(value,['snapshotId','snapshotVersion','cash','available','reserved','positions']);
++  if(!uuid(account.snapshotId)||!positiveVersion(account.snapshotVersion)
++    ||![account.cash,account.available,account.reserved].every(quantity)
++    ||!Array.isArray(account.positions)||account.positions.length>200)throw new Error();
++  const positions=new Set<string>();
++  for(const entry of account.positions){
++    const position=exactObject(entry,['conditionId','tokenId','quantity']);
++    if(typeof position.conditionId!=='string'||!/^0x[0-9a-f]{64}$/.test(position.conditionId)
++      ||typeof position.tokenId!=='string'||!/^[1-9][0-9]{0,77}$/.test(position.tokenId)
++      ||!quantity(position.quantity)||(position.quantity as {n:string}).n==='0')throw new Error();
++    const key=position.conditionId+':'+position.tokenId;
++    if(positions.has(key))throw new Error();
++    positions.add(key);
++  }
++  return account;
++}
++
++export function decodeDedicatedRecent(value: unknown, sessionId: string): Record<string, unknown> {
++  try {
++    const reply = exactObject(value, ['http', 'schemaVersion', 'sessionId', 'recentConfirmed', 'account']);
++    if (reply.http !== 200 || reply.schemaVersion !== 'paper-closed-pair-activity-v1'
++      || !sessions.has(sessionId) || reply.sessionId !== sessionId
++      || !Array.isArray(reply.recentConfirmed) || reply.recentConfirmed.length > 50) throw new Error();
++    const executions = new Set<string>();
++    for (const rawItem of reply.recentConfirmed) {
++      const row = exactObject(rawItem, [
++        'kind', 'venue', 'executionId', 'settledAt', 'snapshotId', 'snapshotVersion',
++        'conditionId', 'tokenId', 'marketTitle', 'outcome', 'quantity', 'notional',
++        'cashFee', 'quantityFee', 'cashDebited', 'unit',
++      ]);
++      if (row.kind !== 'virtual_purchase' || row.venue !== 'polymarket' || row.unit !== 'virtual_USD'
++        || !uuid(row.executionId) || !uuid(row.snapshotId) || !positiveVersion(row.snapshotVersion)
++        || !timestamp(row.settledAt) || typeof row.conditionId !== 'string'
++        || !/^0x[0-9a-f]{64}$/.test(row.conditionId) || typeof row.tokenId !== 'string'
++        || !/^[1-9][0-9]{0,77}$/.test(row.tokenId)
++        || ![row.quantity,row.notional,row.cashFee,row.quantityFee,row.cashDebited].every(quantity)
++        || !((row.marketTitle === null && row.outcome === null)
++          || (label(row.marketTitle,2048) && label(row.outcome,256)))) throw new Error();
++      if (executions.has(row.executionId)) throw new Error();
++      executions.add(row.executionId);
++    }
++    const {schemaVersion, recentConfirmed} = reply;
++    return {schemaVersion, sessionId, recentConfirmed, account:decodeAccount(reply.account)};
++  } catch {
++    throw new StorageRecordUnavailable();
++  }
++}
+--- a/gateway_handler.py
++++ b/gateway_handler.py
+@@ -82,7 +82,7 @@
+         return super().process_request(request, client_address)
+
+
+-def paper_gateway_handler(base, app, upstream):
++def paper_gateway_handler(base, app, upstream, activity_upstream=None):
+     """Call only when the reviewed profile explicitly enables paper.
+
+     `base` is polygon_handler(app, origin) including the existing SPA overlay.
+@@ -167,13 +167,18 @@
+                 if not route_allowed(self.command, self.path):
+                     # Includes unchanged Auth/static and their existing validation.
+                     return super().dispatch()
++                selected_upstream = upstream
++                if target.path.endswith('/activity/recent-confirmed'):
++                    if activity_upstream is None:
++                        return self.gateway_reply(404, gateway_error('RESOURCE_NOT_FOUND', auth=True))
++                    selected_upstream = activity_upstream
+                 lengths = self.headers.get_all('Content-Length', [])
+                 if len(lengths) > 1 or any(not re.fullmatch(r'[0-9]+', x) for x in lengths):
+                     raise InvalidRequest()
+                 length = int(lengths[0]) if lengths else 0
+-                request_headers(self.headers, upstream.origin, self.command, length)
++                request_headers(self.headers, selected_upstream.origin, self.command, length)
+                 body = read_body(self.rfile, length, self._paper_deadline_ns, self.connection)
+-                status, raw, diagnostics = upstream.exchange(self.command, self.path, body, self.headers,
++                status, raw, diagnostics = selected_upstream.exchange(self.command, self.path, body, self.headers,
+                                                 self._paper_deadline_ns)
+                 remaining(self._paper_deadline_ns)
+                 self._paper_reply_active = True
+--- a/gateway_serve.py
++++ b/gateway_serve.py
+@@ -16,36 +16,52 @@
+         return baseline.serve()
+     config = baseline.private_json(os.environ['POLYGON_API_GATEWAY_CONFIG'])
+     expected = {'format', 'upstreamHost', 'upstreamPort', 'ingressKeyFile'}
+-    if type(config) is not dict or set(config) != expected or config['format'] != 'polygon-gateway-v1':
++    if type(config) is not dict:
+         raise SystemExit('invalid gateway configuration')
+-    address = ipaddress.ip_address(config['upstreamHost'])
+-    if (not (address.is_private or address.is_loopback) or address.is_unspecified
+-            or address.is_multicast or type(config['upstreamPort']) is not int
+-            or not 1024 <= config['upstreamPort'] <= 65535):
+-        raise SystemExit('private paper upstream required')
+-    if os.path.realpath(config['ingressKeyFile']) == os.path.realpath(os.environ['V00_KEY_FILE']):
+-        raise SystemExit('independent paper ingress key required')
++    preview = config.get('format') == 'polygon-gateway-pair-activity-v1'
++    if ((preview and set(config) != expected | {'pairActivity'})
++            or (not preview and (set(config) != expected or config['format'] != 'polygon-gateway-v1'))):
++        raise SystemExit('invalid gateway configuration')
++    app, origin = baseline.make_app(), os.environ['V00_ORIGIN']
+
+-    def read_key():
+-        value = baseline.private_json(config['ingressKeyFile'])
+-        if (type(value) is not dict or set(value) != {'format', 'hex'}
+-                or value['format'] != 'polygon-ingress-hmac-v1'
+-                or type(value['hex']) is not str or not re.fullmatch('[0-9a-f]{64}', value['hex'])):
+-            raise ValueError('invalid ingress key')
+-        return bytes.fromhex(value['hex'])
++    def build_upstream(values, transport=PaperUpstream):
++        address = ipaddress.ip_address(values['upstreamHost'])
++        port = values['upstreamPort']
++        if (not (address.is_private or address.is_loopback) or address.is_unspecified
++                or address.is_multicast or type(port) is not int or not 1024 <= port <= 65535):
++            raise SystemExit('private paper upstream required')
++        key_path = values['ingressKeyFile']
++        if os.path.realpath(key_path) == os.path.realpath(os.environ['V00_KEY_FILE']):
++            raise SystemExit('independent paper ingress key required')
+
+-    read_key()
+-    app, origin = baseline.make_app(), os.environ['V00_ORIGIN']
+-    upstream = PaperUpstream(str(address), config['upstreamPort'], origin, read_key)
++        def read_key():
++            value = baseline.private_json(key_path)
++            if (type(value) is not dict or set(value) != {'format', 'hex'}
++                    or value['format'] != 'polygon-ingress-hmac-v1'
++                    or type(value['hex']) is not str or not re.fullmatch('[0-9a-f]{64}', value['hex'])):
++                raise ValueError('invalid ingress key')
++            return bytes.fromhex(value['hex'])
++
++        read_key()
++        return transport(str(address), port, origin, read_key)
++
++    activity = None
++    if preview:
++        values = config['pairActivity']
++        if (type(values) is not dict or set(values) != expected - {'format'}
++                or os.path.realpath(values['ingressKeyFile']) == os.path.realpath(config['ingressKeyFile'])
++                or (values['upstreamHost'], values['upstreamPort']) == (config['upstreamHost'], config['upstreamPort'])):
++            raise SystemExit('independent activity upstream required')
++        activity = build_upstream(values)
+     class PairUpstream(PaperUpstream):
+         def exchange(self, method, target, body, public_headers, deadline_ns, *, identity=False):
+             if method == 'GET' and target.split('?',1)[0] in ('/api/sessions/2d3c94e5-31f0-42fb-a93e-0b822f602cc1/activity', '/api/sessions/a43fb6ea-3855-4dc2-a43e-dfabad9887f1/activity'):
+                 return pair_upstream.exchange(method,target,body,public_headers,deadline_ns,identity=identity)
+             return super().exchange(method,target,body,public_headers,deadline_ns,identity=identity)
+
+-    pair_upstream = PaperUpstream(str(address), 18106, origin, read_key)
+-    paths_upstream = PairUpstream(str(address), config['upstreamPort'], origin, read_key)
+-    Parent = paper_gateway_handler(baseline.polygon_handler(app, origin), app, paths_upstream)
++    pair_upstream = build_upstream(config | {'upstreamPort':18106})
++    paths_upstream = build_upstream(config, PairUpstream)
++    Parent = paper_gateway_handler(baseline.polygon_handler(app, origin), app, paths_upstream, activity)
+     class Handler(Parent):
+         def do_POST(self):
+             if self.path.split('?',1)[0] not in ('/api/auth/request', '/api/auth/verify', '/api/auth/totp/verify', '/api/auth/logout', '/api/auth/contexts', '/api/auth/logout-contexts'):
