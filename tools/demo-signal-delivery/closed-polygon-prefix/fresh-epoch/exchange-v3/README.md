@@ -20,3 +20,26 @@ Signal 52127 was pinned but never claimed. A marker from an earlier window block
 Signal 52358 reached both sessions from Polygon block 98701648. The publisher took 4,481 ms from the block timestamp. The readers started at 5,574 and 5,575 ms and verified the taker event in 626 and 589 ms respectively. The first lease was acquired at 29,431 ms. The second session expired before a lease. Neither produced a verified execution book, financial intent, buy event or debit. The balances remained 100.050344 and 140.000187 virtual USD. The independently stored source checkpoints are 98701648 and 98446190. All temporary database logins were disabled.
 
 Shared-book purchase acceptance remains open. Time the certified account lookup and pre-book lease separately, then repeat against a new signal. Keep the 30-second source deadline and the book freshness and idempotency checks in force.
+
+## Admission and recording checks
+
+The closed pin permits one signal only. An earlier unleased event from the same
+verified epoch stays in the archive queue without holding the pinned signal to
+its expiry. An earlier lease, issued admission, command or financial intent
+still follows the original blocking rules. The two workers time account lookup
+and claim separately. The canonical block reader uses the full block key. The
+quote issuer can retry once with the same quote and lease after a confirmed
+PostgreSQL serialization rollback inside the original book deadline.
+
+| Signal | Shared book after block | Closed Oracle result |
+| --- | ---: | --- |
+| 52600 | 16.87 s | Both received one snapshot. A newer book update arrived before either financial check opened. |
+| 52747 | 9.82 s | Both received one snapshot. The issuer rolled back for one session and the canonical check timed out for the other. |
+| 53267 | 6.32 s | Both received and durably recorded the same quote snapshot. Neither committed a purchase. One writer rolled back on serialization in `live_buy_core.reserve`. The other reached apply after book expiry. |
+
+For 53267, account lookup took 82–101 ms and 63 ms. The successful claims took
+511 ms and 702 ms. A confirmed issuer retry completed with the original snapshot.
+Both virtual balances and prior positions were unchanged, with zero purchases or
+debits from the three signals. Temporary services and logins were closed. The
+shared-book settlement acceptance remains open pending the financial writer's
+cross-session serialization fix.
