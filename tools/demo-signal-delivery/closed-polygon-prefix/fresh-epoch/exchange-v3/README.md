@@ -43,3 +43,32 @@ Both virtual balances and prior positions were unchanged, with zero purchases or
 debits from the three signals. Temporary services and logins were closed. The
 shared-book settlement acceptance remains open pending the financial writer's
 cross-session serialization fix.
+
+## Closed post-book writer turn
+
+The closed pair uses an exclusive writer turn from immediately before opening
+the issuer transaction through the financial commit or confirmed rollback. The
+turn starts after the shared-book rendezvous and preserves separate database
+identities. Waiting consumes the original two-second book validity period.
+Issuer and writer statements also receive its remaining time as a deadline.
+A server-confirmed issuer timeout is rolled back without a retry.
+
+The epoch admission check uses indexed immutable event rows after comparing them
+against all corresponding retained blocks, including the source namespace.
+The state-plan variant keeps the stock financial calculation and compares its
+result with every persisted snapshot in the two demo histories.
+
+| Signal | Shared book after block | Observed outcome |
+| --- | ---: | --- |
+| 53665 | 9.52 s | First writer reached its final check after 1,552 ms. The book had changed. The other writer waited 1,574 ms and did not finish issuance. |
+| 54268 | 6.63 s | Both saw one snapshot. A newer book update arrived before either issuer opened. |
+| 54615 | 8.63 s | Both persisted quotes using one book. The first writer took 1,268 ms to its final check and rolled back after a newer book update. The other waited 1,270 ms and its apply timed out in the original book window. No post-book serialization failure was observed for either writer. |
+
+The latest run retained two quotes with the same book, zero purchase
+executions, zero new purchase events and zero cash postings. Demo balances
+remained 100.050344 and 140.000187 virtual USD. They retained 14 and 7 open
+positions. The confirmed and archive SQL cursors remained at 98704141 and
+98462702, respectively. All temporary financial roles, readers and the
+browser tunnel were closed. Paired settlement within two seconds is still
+open. A serialized writer needs a shorter financial path before both accounts
+can reliably commit on a single snapshot.
