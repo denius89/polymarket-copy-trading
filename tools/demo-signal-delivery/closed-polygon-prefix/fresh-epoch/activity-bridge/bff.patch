@@ -54,7 +54,7 @@
      this.pool=config.pool;this.cursor=config.cursor;this.calendar=config.calendar;this.startEnabled=config.startEnabled;
    }
    async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
-@@ -70,6 +75,20 @@
+@@ -70,6 +75,16 @@
      let catalogVenueId:string|undefined;
      const write=['save','validate','start'].includes(operation.kind);
      try {
@@ -62,12 +62,8 @@
 +        if(!this.dedicatedPool)throw new InputError(404,'RESOURCE_NOT_FOUND');
 +        const {sessionId}=operation;
 +        const ownerId=await withPolygonTransaction(this.pool,'read',async tx=>{
-+          const current=identity(await tx.call('current_identity',{auth}));
-+          const result=await tx.call('q04_session',{auth,session_id:sessionId});
-+          const ownerScope=result.session as {summary?:{sessionId?:unknown;mode?:unknown}}|null;
-+          if(result.http!==200||ownerScope?.summary?.sessionId!==sessionId||ownerScope.summary.mode!=='paper')
-+            throw new StorageRecordUnavailable();
-+          return current.user_id as string;
++          // The dedicated paper table authorizes the exact owner/session pair.
++          return identity(await tx.call('current_identity',{auth})).user_id as string;
 +        },executionStartedAt);
 +        const result=await readDedicatedRecent(this.dedicatedPool,ownerId,sessionId,executionStartedAt);
 +        return {status:200,body:decodeDedicatedRecent(result,sessionId)};

@@ -1,9 +1,9 @@
 # Closed Polymarket Activity bridge
 
 The existing closed Auth database verifies the browser's regular login with
-`polygon.current_identity` and verifies the exact paper session with
-`polygon.q04_session` in the same transaction. The new, isolated BFF then
-sends only the two UUIDs through the dedicated database's Unix socket.
+`polygon.current_identity`. The isolated BFF sends only the authenticated
+owner UUID and requested session UUID through the dedicated database's Unix
+socket. That database is authoritative for the owner and session pair.
 The browser never supplies the owner UUID. The dedicated function checks the
 authenticated peer role, read-only serializable transaction, exact
 owner/session pair, Polymarket venue and physical database scope before using

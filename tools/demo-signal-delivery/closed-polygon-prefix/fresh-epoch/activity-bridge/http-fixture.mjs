@@ -17,18 +17,14 @@ let wrongOwner=false;
 const ownIds=['44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555555'];
 const sourcePool={async connect(){return {release(){},async query({text,values}){
   if (!text.startsWith('SELECT polygon.')) return {rows:[]};
-  const {auth,session_id:sessionId}=JSON.parse(values[0]);
+  assert.equal(text,'SELECT polygon.current_identity($1::jsonb) AS reply');
+  const {auth}=JSON.parse(values[0]);
   assert.match(auth.cookie_digest,/^[0-9a-f]{64}$/);
   const owner=logins.indexOf(auth.login_id);
   if(owner<0)return {rows:[{reply:{http:401,reason:'AUTH_REVOKED'}}]};
-  if(text==='SELECT polygon.current_identity($1::jsonb) AS reply'){
-    const ownerId=ownIds[wrongOwner?1-owner:owner];
-    return {rows:[{reply:{http:200,user_id:ownerId,read_context_id:ownerId,
-      scope_id:fixedUuid,scope_revision:'q02-read-scope-v1:'+fixedUuid+':1'}}]};
-  }
-  assert.equal(text,'SELECT polygon.q04_session($1::jsonb) AS reply');
-  return {rows:[{reply:sessionId!==sessions[owner]?{http:404,reason:'RESOURCE_NOT_FOUND'}:
-    {http:200,session:{summary:{sessionId,mode:'paper'},financialSnapshot:{free:{n:'200',d:'1'},positions:[]}}}}]};
+  const ownerId=ownIds[wrongOwner?1-owner:owner];
+  return {rows:[{reply:{http:200,user_id:ownerId,read_context_id:ownerId,
+    scope_id:fixedUuid,scope_revision:'q02-read-scope-v1:'+fixedUuid+':1'}}]};
 }};}};
 const dedicatedPool={async connect(){
   let readOnly=false;
@@ -93,11 +89,11 @@ for (const index of [0,1]) {
   assert.deepEqual(own.body.account.positions.map(row=>row.tokenId),['42']);
   assert.equal((await fetchActivity(sessions[1-index],logins[index])).status,404);
 }
-assert.equal(reads,2);
+assert.equal(reads,4);
 wrongOwner=true;
 assert.equal((await fetchActivity(sessions[0],logins[0])).status,404);
 wrongOwner=false;
 wrongRecord=true;
 assert.equal((await fetchActivity(sessions[0],logins[0])).status,503);
-assert.equal(reads,4);
+assert.equal(reads,6);
 console.log('Scoped HTTP fixture passed: 2 owners, 2 cross-session denials, unsigned/auth/unknown/query refusal, mismatched SQL fails closed.');
