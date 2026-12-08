@@ -1,0 +1,233 @@
+# Closed address trial only. Apply at the installed runtime root.
+# profile-entry.py SHA256 678812b9712c7932f5e3c15abe44a89c905a16981b844bdf15c7a3500868c561
+# collectors.py SHA256 6cc072a3c1639057325114a93dc2757aa5e14e34e24543faf83fb5e3b7c7e383
+# source.py SHA256 345a60f78499006254f9c9365133aee363b0b2a6e29e072137a785b4da4ce24f
+# The address DB expects dRPC and Base official RPC for confirmation. PublicNode stays discovery-only.
+--- a/profile-entry.py
++++ b/profile-entry.py
+@@ -136,12 +136,14 @@
+         return run(args,on_ready=lambda:ready("polymarket"))
+
+
+-def limitless(profile, address, scoped, amount, seconds, check, anchor, *, persistent=False):
++def limitless(profile, address, scoped, amount, seconds, check, anchor, *, persistent=False, fresh=False):
+     from book_engine import q
+     from closed_limitless_checkpoint import Checkpoint
+     from personal_limitless_worker import PersonalLimitless, PersonalScope, finalize_buys, run_limitless
+     from source import BASE_DISCOVERY_FALLBACK, RPC, rpc
+
++    if fresh and (anchor is None or persistent or type(seconds) is not int or not 15<=seconds<=1800):
++        raise ValueError("Fresh Limitless requires a prepared anchor and a bounded runtime")
+     micros=amount*1_000_000
+     if micros.denominator!=1 or micros<=0:
+         raise ValueError("Limitless requires an exact positive micro-unit cap")
+@@ -177,7 +179,7 @@
+         raise ValueError("Limitless assignment differs from the financial profile")
+     waiting,stop=Event(),Event()
+     adapter=PersonalLimitless(scope,db,waiting)
+-    if adapter.pending():
++    if not fresh and adapter.pending():
+         waiting.set()
+     for signum in (signal.SIGINT,signal.SIGTERM):
+         signal.signal(signum,lambda *_:stop.set())
+@@ -197,6 +199,19 @@
+             if (isinstance(blocks,(tuple,list)) and len(blocks)==2
+                     and all(type(block) is int and block>=0 for block in blocks) and blocks[0]<=blocks[1]):
+                 safe["unreadRange"]=blocks
++        if entry.get("stage")=="limitless-signal-expiry-timing":
++            if entry.get("phase") in {"before_source_check", "before_source_retry",
++                                       "after_source_check", "after_source_binding"}:
++                safe["phase"]=entry["phase"]
++            if entry.get("deadlineBasis") in {"source_block", "first_read", "service_cutoff"}:
++                safe["deadlineBasis"]=entry["deadlineBasis"]
++            for key in ("blockNumber", "logIndex", "blockAtMs", "firstReadAtMs",
++                        "sourceCheckFinishedAtMs", "decisionAtMs"):
++                value=entry.get(key)
++                if type(value) is int and 0<=value<2**53:
++                    safe[key]=value
++            if type(entry.get("sourceVerified")) is bool:
++                safe["sourceVerified"]=entry["sourceVerified"]
+         print(json.dumps(safe),flush=True)
+
+     def checkpoint_witness(method,*params):
+@@ -210,12 +225,15 @@
+     # The scanner begins after the seed and separately ignores pre-session
+     # events. A seed after activation would silently omit part of the session.
+     checkpoint_identity = identity if anchor is None else identity | {"activationAnchor": anchor}
+-    progress=Checkpoint(Path(scoped["checkpointFile"]),checkpoint_identity,cursor,checkpoint_witness,report,
++    checkpoint_path=Path(scoped["checkpointFile"])
++    progress=Checkpoint(checkpoint_path,checkpoint_identity,cursor,checkpoint_witness,report,
+                         activation_anchor=None if anchor is None else (anchor["hash"], started.timestamp()))
+     with progress.lock():
++        if fresh and not checkpoint_path.is_file():
++            raise ValueError("Fresh Limitless requires a saved checkpoint")
+         for attempt in range(4):
+             try:
+-                cursor=progress.resume(persist_seed=not check)
++                cursor=progress.resume(persist_seed=not check and not fresh)
+                 break
+             except (OSError,ValueError) as error:
+                 finality_lag=isinstance(error,ValueError) and str(error)==(
+@@ -226,22 +244,26 @@
+                     raise
+                 report({"stage":"limitless-checkpoint-witness","status":"waiting",
+                         "reason":"BASE_FINALITY_LAG" if finality_lag else "RPC_UNAVAILABLE"})
++        if fresh and adapter.pending():
++            raise ValueError("Reconcile pending Limitless purchases before fresh mode")
+         ready("limitless")
+         if check:
+             return 0
+-        with ThreadPoolExecutor(max_workers=3) as pool:
+-            checkpoint_task=pool.submit(progress.maintain,stop)
++        with ThreadPoolExecutor(max_workers=2 if fresh else 3) as pool:
++            checkpoint_tasks=() if fresh else (pool.submit(progress.maintain,stop),)
+             scanner_options={"warm_tip":True} if persistent else {}
++            scan_start=max(started,datetime.now(timezone.utc)) if fresh else started
+             workers=(
+                 pool.submit(run_limitless,adapter,scope.wallet,stop,monotonic()+seconds,report,
+-                            buy_budget=q(amount),allow_no=allow_no,discovery_cursor=cursor,
+-                            discovery_hash=progress.digest,started_ms=int(started.timestamp()*1000),
+-                            range_processed=progress.complete,**scanner_options),
+-                pool.submit(finalize_buys,adapter,stop,report,stop_after_first=False),
++                            buy_budget=q(amount),allow_no=allow_no,discovery_cursor=None if fresh else cursor,
++                            discovery_hash=None if fresh else progress.digest,
++                            started_ms=int(scan_start.timestamp()*1000),
++                            range_processed=None if fresh else progress.complete,**scanner_options),
++                pool.submit(finalize_buys,adapter,stop,report,stop_after_first=fresh),
+             )
+-            finished,_=wait((*workers,checkpoint_task),return_when=FIRST_COMPLETED)
++            finished,_=wait((*workers,*checkpoint_tasks),return_when=FIRST_COMPLETED)
+             stop.set()
+-            for worker in (*finished,checkpoint_task):
++            for worker in (*finished,*checkpoint_tasks):
+                 worker.result()
+     return 0
+
+@@ -251,7 +273,9 @@
+     parser.add_argument("profile",type=Path)
+     parser.add_argument("--check",action="store_true")
+     parser.add_argument("--require-prepared-anchor", action="store_true")
+-    parser.add_argument("--persistent-limitless",action="store_true")
++    modes=parser.add_mutually_exclusive_group()
++    modes.add_argument("--persistent-limitless",action="store_true")
++    modes.add_argument("--fresh-limitless",action="store_true")
+     args=parser.parse_args()
+     script=Path(__file__).resolve()
+     profile=read_operator(args.profile)
+@@ -260,6 +284,8 @@
+     maximum=policy["seconds"]
+     if type(maximum) is not int or not 15<=maximum<=21600:
+         raise ValueError("Expected a bounded closed runtime window")
++    if args.fresh_limitless and (profile["venue"]!="limitless" or maximum>1800):
++        parser.error("Fresh mode requires a closed Limitless policy of at most 1800 seconds")
+     remaining=int((expires-datetime.now(timezone.utc)).total_seconds())
+     if args.persistent_limitless:
+         if profile["venue"]!="limitless":
+@@ -268,11 +294,12 @@
+         remaining=min(maximum,remaining)
+     if remaining<15:
+         raise ValueError("Demo session has insufficient time left")
+-    address, scoped, anchor = connection_policy(policy, profile, args.require_prepared_anchor)
++    address, scoped, anchor = connection_policy(policy, profile, args.require_prepared_anchor or args.fresh_limitless)
+     venue=profile["venue"]
+     if venue=="polymarket":
+         return polymarket(profile,address,scoped,amount,remaining,args.check,anchor)
+-    return limitless(profile,address,scoped,amount,remaining,args.check,anchor,persistent=args.persistent_limitless)
++    return limitless(profile,address,scoped,amount,remaining,args.check,anchor,
++                     persistent=args.persistent_limitless,fresh=args.fresh_limitless)
+
+
+ if __name__=="__main__":
+--- a/collectors.py
++++ b/collectors.py
+@@ -175,11 +175,36 @@
+     observed_ns, observed_ms = item[3]
+     event_age_ns = 0 if source_ms is None else max(0, observed_ms - source_ms) * 1_000_000
+     deadline_ns = observed_ns + LIMITLESS_SIGNAL_WINDOW_NS - event_age_ns
++    deadline_basis = 'source_block' if source_ms is not None else 'first_read'
+     if end is not None:
+-        deadline_ns = min(deadline_ns, int(end * 1_000_000_000))
++        service_deadline_ns = int(end * 1_000_000_000)
++        if service_deadline_ns < deadline_ns:
++            deadline_basis = 'service_cutoff'
++        deadline_ns = min(deadline_ns, service_deadline_ns)
++    source_check_finished_ms = None
++    source_verified = None
++
++    def report_expiry(phase, decision_ms, block_ms=source_ms, basis=deadline_basis):
++        if report is None:
++            return
++        payload = {
++            'stage': 'limitless-signal-expiry-timing', 'reason': 'LIMITLESS_SIGNAL_EXPIRED',
++            'phase': phase, 'deadlineBasis': basis,
++            'blockNumber': int(item[0]['blockNumber'], 16),
++            'logIndex': int(item[0]['logIndex'], 16),
++            'firstReadAtMs': observed_ms, 'decisionAtMs': decision_ms,
++        }
++        if block_ms is not None:
++            payload['blockAtMs'] = block_ms
++        if source_check_finished_ms is not None:
++            payload['sourceCheckFinishedAtMs'] = source_check_finished_ms
++            payload['sourceVerified'] = source_verified
++        report(payload)
++
+     if stop.is_set():
+         return None
+     if time.monotonic_ns() >= deadline_ns:
++        report_expiry('before_source_check', source.observe()[1])
+         raise GateSkip('LIMITLESS_SIGNAL_EXPIRED')
+     try:
+         read = limitless_source(item, subscriptions, started_ms)
+@@ -194,15 +219,21 @@
+         if stop.wait(retry_delay):
+             return None
+         if time.monotonic_ns() >= deadline_ns:
++            report_expiry('before_source_retry', source.observe()[1])
+             raise GateSkip('LIMITLESS_SIGNAL_EXPIRED') from error
+         # Retry only public reads, using the original observation and deadline.
+         try:
+             read = limitless_source(item, subscriptions, started_ms)
+         except SOURCE_ERRORS as retry_error:
+             raise GateSkip('LIMITLESS_SOURCE_' + source_failure_reason(retry_error)) from retry_error
++    if report is not None:
++        source_check_finished_ms = source.observe()[1]
++        source_verified = len(read[4]) == 1
+     if stop.is_set():
+         return None
+     if time.monotonic_ns() >= deadline_ns:
++        verified_block_ms = read[4][0].get('sourceTimestampMs', source_ms) if source_verified else source_ms
++        report_expiry('after_source_check', source.observe()[1], verified_block_ms)
+         raise GateSkip('LIMITLESS_SIGNAL_EXPIRED')
+     market, title, terms, rejection, matches = read
+     if len(matches) != 1:
+@@ -216,7 +247,9 @@
+         proof['bookProjection'] = {'kind': 'limitless-yes-complement-v1',
+             'canonicalYesToken': market.book_pair[0], 'quotedToken': market.token, 'marketId': market.market}
+     try:
+-        if source.observe()[1] - event['signalAtMs'] >= LIMITLESS_SIGNAL_WINDOW_NS // 1_000_000:
++        decision_ms = source.observe()[1]
++        if decision_ms - event['signalAtMs'] >= LIMITLESS_SIGNAL_WINDOW_NS // 1_000_000:
++            report_expiry('after_source_binding', decision_ms, event['signalAtMs'], 'source_block')
+             raise GateSkip('LIMITLESS_SIGNAL_EXPIRED')
+         if rejection is not None:
+             raise GateSkip(rejection)
+--- a/source.py
++++ b/source.py
+@@ -28,7 +28,7 @@
+ LIMITLESS_ORDER_DOC = 'https://docs.limitless.exchange/api-reference/trading/create-order'
+ LIMITLESS_FEE_DOC = 'https://docs.limitless.exchange/developers/migrate-to-new-trading-venues'
+ LIMITLESS_BOOK_DOC = 'https://docs.limitless.exchange/api-reference/trading/orderbook'
+-RPC = ('https://base-rpc.publicnode.com', 'https://mainnet.base.org')
++RPC = ('https://base.drpc.org', 'https://mainnet.base.org')
+ BASE_LEGACY_DISCOVERY = 'https://base.drpc.org'
+ BASE_DISCOVERY_FALLBACK = 'https://base-rpc.publicnode.com'
+ MATCH = '0x363a587c4640b524767666acd46b6600a7308a3692b1c11c2f5a930318e04866'
+@@ -206,7 +206,7 @@
+
+
+ def rpc(method, *params, endpoint=RPC[0]):
+-    discovery = endpoint == BASE_LEGACY_DISCOVERY and (
++    discovery = endpoint == BASE_DISCOVERY_FALLBACK and (
+         method == 'eth_getLogs' or (method == 'eth_getBlockByNumber' and len(params)==2
+             and params[1] is False and isinstance(params[0],str)
+             and (params[0] in ('latest','finalized') or re.fullmatch(r'0x[0-9a-f]{1,14}',params[0])))

@@ -8,7 +8,6 @@ from fractions import Fraction
 import json
 from pathlib import Path
 import runpy
-import shutil
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
@@ -17,8 +16,6 @@ from types import SimpleNamespace
 
 
 FOLDER = Path(__file__).resolve().parent
-DELIVERY = FOLDER.parents[1]
-CAPACITY = DELIVERY / 'closed-polygon-capacity'
 
 
 @contextmanager
@@ -163,20 +160,14 @@ def run(folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--retained', type=Path, required=True, help='retained 47555 quote and direct sources')
+    parser.add_argument('--retained', type=Path, required=True, help='complete retained 47555 runtime')
     args = parser.parse_args()
     with TemporaryDirectory(prefix='paired-prebook-') as name:
         folder = Path(name)
-        stock = folder / 'stock'
-        stock.mkdir()
-        runpy.run_path(str(CAPACITY / 'check-book.py'))['assemble'](stock)
-        for file in ('closed_polygon_quote.py', 'direct_polygon_buy.py'):
-            shutil.copyfile(args.retained / file, stock / file)
-        file = 'closed_polygon_capacity_book.py'
-        shutil.copyfile(CAPACITY / file, stock / file)
         compiled = folder / 'compiled'
-        fingerprints = runpy.run_path(str(FOLDER / 'build-paired-prebook.py'))['build'](stock, compiled)
-        sys.path.insert(0, str(compiled))
+        retained = args.retained.resolve(strict=True)
+        fingerprints = runpy.run_path(str(FOLDER / 'build-paired-prebook.py'))['build'](retained, compiled)
+        sys.path[:0] = [str(compiled), str(retained)]
         print(json.dumps({'acceptance':run(folder), 'fingerprints':fingerprints}, sort_keys=True))
 
 
