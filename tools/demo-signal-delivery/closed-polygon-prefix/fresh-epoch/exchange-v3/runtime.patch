@@ -1,0 +1,238 @@
+diff --git a/direct_polygon_buy.py b/direct_polygon_buy.py
+index bde0db5..b900b0b 100644
+--- a/direct_polygon_buy.py
++++ b/direct_polygon_buy.py
+@@ -7,6 +7,7 @@ from time import monotonic, monotonic_ns
+ from types import SimpleNamespace
+
+ from book_engine import GateSkip
++from exchange_v3 import EXCHANGE_V3
+ from collectors import PolymarketWriter
+ from hybrid_book import HybridBookGate
+ from maker_collector import fee_for_copy
+@@ -110,6 +111,8 @@ def validate_estimate(event, estimate):
+     block, head = checked_headers(proof['header'], proof['canonicalBlock'], proof['finalizedBlock'])
+     binding = proof['marketBinding']
+     if ((binding['conditionId'], binding['tokenId']) != (event['marketId'], event['outcomeId'])
++            or (binding['protocol'] == 'v2') != (wire['match']['exchange'] == EXCHANGE_V3)
++            or (binding['protocol'] == 'v2' and len(estimate['fills']) != 1)
+             or not event['signalAtMs'] <= proof['publishedAtMs'] <= event['firstSeenMs']
+             or sha(proof) != wire['evidenceRef'] or sha(proof['receipt']) != f['receiptSha256']
+             or match_fill(proof['log'], proof['receipt'], event['marketId']) != wire['match']
+@@ -205,7 +208,7 @@ def run_direct_polygon(adapter, wallet, stop, deadline, report, *, buy_budget, s
+
+         def prepare_published(job, first_at, first_ns):
+             log = job['payload']['log']
+-            binding = market_binding({'outcomeId': log['tokenId']}, 2, discover=True)
++            binding = market_binding({'outcomeId': log['tokenId'], 'exchange': log.get('exchange')}, 2, discover=True)
+             slug = binding['slug']
+             if not isinstance(slug, str) or not poly.SLUG.fullmatch(slug):
+                 raise Skip('POLYGON_DIRECT_MARKET_SLUG')
+@@ -215,7 +218,8 @@ def run_direct_polygon(adapter, wallet, stop, deadline, report, *, buy_budget, s
+                 parameters = params.submit(local_gate.prepare_market, market)
+                 resolved = build_resolution(job, rpc, binding, first_at, first_ns)
+                 (delay, delay_ref, policy, baseline, exchange), _ = parameters.result()
+-            if resolved.event['venueReceipt']['match']['role'] == 'maker':
++            if (resolved.event['venueReceipt']['match']['role'] == 'maker'
++                    and exchange != EXCHANGE_V3):
+                 fee_for_copy(resolved, policy, exchange)
+             else:
+                 verify_observed_fee(resolved, policy, exchange)
+@@ -303,7 +307,7 @@ def run_direct_polygon(adapter, wallet, stop, deadline, report, *, buy_budget, s
+                         market_wait = gate.wait_market_delay
+                     else:
+                         first_at, first_ns = utc_ms(), monotonic_ns()
+-                        binding = market_binding({'outcomeId': log['tokenId']}, 2, discover=True)
++                        binding = market_binding({'outcomeId': log['tokenId'], 'exchange': log.get('exchange')}, 2, discover=True)
+                         slug = binding['slug']
+                         if not isinstance(slug, str) or not poly.SLUG.fullmatch(slug):
+                             raise Skip('POLYGON_DIRECT_MARKET_SLUG')
+@@ -314,7 +318,8 @@ def run_direct_polygon(adapter, wallet, stop, deadline, report, *, buy_budget, s
+                             parameters = pool.submit(load_parameters, market)
+                             resolved = build_resolution(job, rpc, binding, first_at, first_ns)
+                             (delay, delay_ref, policy, baseline, exchange), _ = parameters.result()
+-                        if resolved.event['venueReceipt']['match']['role'] == 'maker':
++                        if (resolved.event['venueReceipt']['match']['role'] == 'maker'
++                    and exchange != EXCHANGE_V3):
+                             fee_for_copy(resolved, policy, exchange)
+                         else:
+                             verify_observed_fee(resolved, policy, exchange)
+diff --git a/hybrid_book.py b/hybrid_book.py
+index f9f20c5..099f8ee 100644
+--- a/hybrid_book.py
++++ b/hybrid_book.py
+@@ -47,7 +47,7 @@ class HybridBookGate(RtdsBookGate):
+     def configure(self, market, policy, baseline):
+         with self.changed:
+             key = (market.venue, market.market, market.token)
+-            params = (rational(policy['priceTick']), rational(policy['minimumQuantity']), baseline['neg_risk'])
++            params = (rational(policy['priceTick']), rational(policy['minimumQuantity']), baseline['neg_risk'], baseline.get('version'))
+             if key == self.key and params == self.params and not self.terminal:
+                 return self.generation
+             if self.key:
+@@ -66,9 +66,9 @@ class HybridBookGate(RtdsBookGate):
+     def publish_rest(self, payload, generation, window, *, received=None):
+         if (payload['market'], payload['asset_id']) != self.key[1:]:
+             raise GateSkip('BOOK_REST_IDENTITY')
+-        tick, minimum, neg_risk = self.params
++        tick, minimum, neg_risk, version = self.params
+         if (rational(payload['tick_size']) != tick or rational(payload['min_order_size']) != minimum
+-                or payload.get('neg_risk') is not neg_risk or payload.get('version') is not None):
++                or payload.get('neg_risk') is not neg_risk or payload.get('version') != version):
+             raise GateSkip('BOOK_REST_MARKET_PARAMETERS')
+         stamp = snapshot_time(payload['timestamp'])
+         frame = source.book_message(self.market, generation, stamp, payload, digest=payload['hash'])
+diff --git a/market_policy.py b/market_policy.py
+index e36636c..ea11439 100644
+--- a/market_policy.py
++++ b/market_policy.py
+@@ -6,6 +6,7 @@ from urllib.parse import urlencode
+
+ import source
+ from book_engine import rational
++from exchange_v3 import CONTRACT, EXCHANGE_V3, RATE, SDK, fee_micros, positions_for
+ from published_delay import MarketParameterError, delay_for_market
+ from resolver import FILL, MATCH, decode, uint
+
+@@ -62,8 +63,10 @@ def load_market(market):
+             or Decimal(str(book['tick_size'])) != tick or Decimal(str(book['min_order_size'])) != minimum):
+         raise MarketParameterError('MARKET_TICK_OR_MINIMUM_UNPROVEN')
+     neg_risk = book.get('neg_risk')
++    v3 = detail.get('version') == 'v2'
+     if (type(neg_risk) is not bool or detail.get('negRisk') is not neg_risk
+-            or book.get('version') is not None or market.side != 'BUY'):
++            or market.side != 'BUY' or book.get('version') != ('v2' if v3 else None)
++            or (v3 and positions_for(market.token) != (market.market, detail.get('positionIds')))):
+         raise MarketParameterError('MARKET_CONTRACT_SHAPE_UNPROVEN')
+     curve = info.get('fd') or {}
+     rate = Decimal(str(curve.get('r', '0')))
+@@ -83,7 +86,14 @@ def load_market(market):
+               'feeRounding': 'exact-zero' if free else 'floor-5dp',
+               'orderShape': 'polymarket-market-fak', 'marketTitle': detail['question'],
+               'outcomeTitle': outcomes[0]['o'], 'evidenceRef': [source.POLY_MARKET_DOC, FEE_DOC, BOOK_DOC]}
+-    return delay, delay_ref, policy, book, CTF_EXCHANGES[neg_risk]
++    if v3:
++        schedule = detail.get('feeSchedule') or {}
++        if (not paid or rate != Decimal('0.05') or Decimal(str(schedule.get('rate', '0'))) != rate
++                or type(schedule.get('exponent')) is not int or schedule['exponent'] != 1
++                or schedule.get('takerOnly') is not True):
++            raise MarketParameterError('MARKET_V3_FEE_PROFILE_UNPROVEN')
++        policy['evidenceRef'].extend((SDK, CONTRACT))
++    return delay, delay_ref, policy, book, EXCHANGE_V3 if v3 else CTF_EXCHANGES[neg_risk]
+
+
+ def prepare_market(market):
+@@ -104,6 +114,9 @@ def verify_observed_fee(resolved, policy, exchange):
+     if match['exchange'] != exchange:
+         raise FeeEvidenceError('FEE_CONTRACT_MISMATCH', observedExchange=match['exchange'], expectedExchange=exchange)
+     rate = rational(policy['feeRate'])
++    if exchange == EXCHANGE_V3:
++        verify_v3_taker_fee(resolved, policy, match, rate)
++        return
+     known = VERIFIED_FLOOR.get((exchange, rate))
+     if policy['feeModel'] == 'polymarket-v2-single-match' and known:
+         policy['evidenceRef'].extend('observed-polymarket-ctf-buy:sha256:' + sha for sha in known)
+@@ -147,3 +160,28 @@ def verify_observed_fee(resolved, policy, exchange):
+     if floor == ((raw_fee + 5) // 10) * 10:
+         raise FeeEvidenceError('FEE_ROUNDING_INDETERMINATE', observedFeeRaw=taker[4], floorFeeRaw=floor)
+     policy['evidenceRef'].append('observed-ctf-taker-fee:' + resolved.event['venueReceipt']['evidenceRef'])
++
++def verify_v3_taker_fee(resolved, policy, match, rate):
++    if (match.get('role') != 'taker' or rate != RATE
++            or policy['feeModel'] != 'polymarket-v2-single-match'):
++        raise FeeEvidenceError('FEE_V3_TAKER_PROFILE_UNPROVEN')
++    logs = resolved.evidence['receipt']['logs']
++    ordinal = match['receiptOrdinal']
++    row = logs[ordinal]
++    topics, values = decode(row, 4, 3)
++    if (row['address'].lower() != EXCHANGE_V3 or topics[0] != MATCH
++            or uint(row['logIndex']) != match['logIndex'] or values[0] != 0):
++        raise FeeEvidenceError('FEE_EVENT_IDENTITY')
++    fees = []
++    for log in logs[:ordinal]:
++        if log['address'].lower() != EXCHANGE_V3 or not log.get('topics'):
++            continue
++        if log['topics'][0].lower() == FILL:
++            fill_topics, fill_values = decode(log, 7, 4)
++            if fill_topics[1:3] == topics[1:3] and fill_values[:4] == values:
++                fees.append(fill_values[4])
++    shares, gross = rational(match['quantity']), rational(match['gross'])
++    if len(fees) != 1 or fees[0] != fee_micros(gross, shares):
++        raise FeeEvidenceError('FEE_V3_OBSERVED_AMOUNTS_UNPROVEN')
++    policy['evidenceRef'].append('observed-polymarket-exchange-v3-taker:sha256:'
++                                 + resolved.event['venueReceipt']['evidenceRef'])
+diff --git a/personal_range.py b/personal_range.py
+index 7776345..3ccb0f8 100644
+--- a/personal_range.py
++++ b/personal_range.py
+@@ -4,8 +4,8 @@ from ssl import SSLError
+ from time import monotonic, time_ns
+ from urllib.error import HTTPError
+
+-from personal_source import normalize_fill
+-from resolver import EXCHANGES, FILL, Skip, hex_id, sha, uint
++from personal_source import OBSERVED_EXCHANGES, normalize_fill
++from resolver import FILL, Skip, hex_id, sha, uint
+
+
+ def timestamp(value):
+@@ -138,9 +138,9 @@ def read_range_with_head(rpc, cursor, *, target_number=None, deadline, max_block
+     logs, fetched = {}, {}
+     # The Polygon reader accepts short log requests. Their disjoint slices still
+     # form one verified range, with one total log cap and one contiguous header chain.
+-    for slice_start in range(start, end + 1, 64):
+-        slice_end = min(end, slice_start + 63)
+-        for exchange in sorted(EXCHANGES):
++    for slice_start in range(start, end + 1, 48):
++        slice_end = min(end, slice_start + 47)
++        for exchange in sorted(OBSERVED_EXCHANGES):
+             logs_found = read('eth_getLogs', [dict(address=exchange, fromBlock=hex(slice_start), toBlock=hex(slice_end),
+                                                    topics=[FILL, None, owner])])
+             if not isinstance(logs_found, list) or len(logs) + len(logs_found) > 128:
+diff --git a/personal_source.py b/personal_source.py
+index 147e7ee..98d9ed1 100644
+--- a/personal_source.py
++++ b/personal_source.py
+@@ -10,13 +10,16 @@ from resolver import EXCHANGES, FILL, MATCH, Skip, decode, hex_id, sha, uint
+ import rtds_provenance
+ import taker_data
+ import source
++from exchange_v3 import EXCHANGE_V3, positions_for
++
++OBSERVED_EXCHANGES = EXCHANGES | {EXCHANGE_V3}
+
+ STANDARD = '0xe111180000d2663c0091e4f400237545b87b996b'
+
+
+ def normalize_fill(log, receipt, wallet):
+     exchange = hex_id(log['address'], 20)
+-    if (exchange not in EXCHANGES or log.get('removed') is not False
++    if (exchange not in OBSERVED_EXCHANGES or log.get('removed') is not False
+             or receipt.get('status') != '0x1'):
+         raise Skip('PERSONAL_FILL_RECEIPT')
+     topics, words = decode(log, 7, 4)
+@@ -51,7 +54,12 @@ def market_binding(event, timeout, *, discover=False):
+         raise Skip('PERSONAL_MARKET_TOKEN')
+     if timeout <= 0:
+         raise Skip('PERSONAL_MARKET_TIME')
+-    url = 'https://gamma-api.polymarket.com/markets?clob_token_ids=' + token
++    v3 = event.get('exchange') == EXCHANGE_V3
++    position = positions_for(token) if v3 else None
++    if v3 and position is None:
++        raise Skip('PERSONAL_V3_POSITION_UNSUPPORTED')
++    field = 'condition_ids=' + position[0] if v3 else 'clob_token_ids=' + token
++    url = 'https://gamma-api.polymarket.com/markets?' + field
+     request = Request(url, headers={'Accept': 'application/json'})
+     with source.OPENER.open(request, timeout=min(2, timeout)) as response:
+         raw = response.read(2_000_001)
+@@ -76,7 +84,9 @@ def market_binding(event, timeout, *, discover=False):
+     labels = row['outcomes']
+     labels = json.loads(labels) if isinstance(labels, str) else labels
+     condition = hex_id(row['conditionId'], 32)
+-    if (row['version'] != 'v1' or (not discover and condition != event['marketId']) or len(ids) != 2
++    if (row['version'] != ('v2' if v3 else 'v1')
++            or (v3 and (condition, ids) != position)
++            or (not discover and condition != event['marketId']) or len(ids) != 2
+             or len(set(ids)) != 2 or not all(re.fullmatch(r'0|[1-9][0-9]{0,77}', x) and int(x) < 2**256 for x in ids)
+             or not isinstance(labels, list) or len(labels) != 2):
+         raise Skip('PERSONAL_MARKET_BINDING')
