@@ -166,3 +166,47 @@ cursors were 98706885 and 98480014. The temporary workers were stopped and
 all temporary database logins were disabled. Paired purchase acceptance
 remains open. Measure and shorten the per-account accounting and flush
 work inside the original book deadline.
+
+## Incremental account snapshots and capacity
+
+`receipt-snapshot-delta.sql` derives the two new snapshots from the sealed
+current-day account state and the actual new intent, execution and fills.
+The two snapshots still carry their own IDs and versions. Only the affected
+position row is written on this path. An unsupported date transition uses
+the original full calculation. The writer checks the old command prefix
+once under the account lock. The new receipts, commands, financial
+postings, book freshness and final acknowledgement are still validated.
+In the rollback preview and installation, 46 stored snapshots matched the
+unchanged full calculation exactly.
+
+On 8 December the live signal 57166 reached both accounts with one book
+7.145 s after the source event. The two issuer stages took 849 and 761 ms,
+and both accounting statements rolled back before the final book check.
+One timed out during reserve admission and the other while validating
+settlement arithmetic. There was no new purchase in Activity, position
+or cash debit. Available balances stayed at 100.050344 and 140.000187
+virtual USD. `receipt-native-rational.sql` then reused PostgreSQL's native
+numeric GCD. Exact value forms, malformed inputs and arithmetic boundary
+cases are compared with the original implementation before committing.
+
+The local benchmark uses PostgreSQL 17.12 on an Apple M3 and the retained
+financial-core fixture with one shared, saved book per wave. It includes
+the same snapshot delta and preserves the 2 s book deadline. Each
+configuration runs three waves at 100 accounts and three at 1,000. It does
+not measure the Oracle quote issuer, public source or UI.
+
+| Writers and databases | Purchases at 100 | Purchases at 1,000 by wave | Worst p95 at 1,000 | Last commit at 1,000 |
+| --- | ---: | --- | ---: | ---: |
+| 8, snapshot delta | 300/300 | 818, 976, 821 | 1,872 ms | 1,976 ms |
+| 16, snapshot delta | 300/300 | 1,000, 911, 862 | 1,875 ms | 1,979 ms |
+| 16, snapshot delta and native GCD | 300/300 | 1,000, 1,000, 1,000 | 1,849 ms | 1,952 ms |
+
+The last workload verified 3,300 purchases, 3,300 cash debits and 3,300
+returned receipts after a PostgreSQL restart. All 7,600 account snapshots
+matched stock financial accounting. No commit was acknowledged after the
+book deadline. Accounts had no stranded reserve after a simulated
+interruption. `stage-delta-capacity.py` stages the fixture from a checkout
+containing the retained-portfolio workload and its Node dependencies. Use
+`--native-rational` with that stage script for the last row, then run
+`polygon-retained-portfolio-load.mjs POSTGRES_BIN 100,1000 3 atomic 16 least-served ladder 16`
+from the staged root with `CCT_PM_PORTFOLIO_TWO_MARKETS=1`.
