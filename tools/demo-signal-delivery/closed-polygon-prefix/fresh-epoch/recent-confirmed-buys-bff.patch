@@ -1,0 +1,132 @@
+--- a/apps/api/src/http/handler.ts
++++ b/apps/api/src/http/handler.ts
+@@ -7,6 +7,7 @@
+ import { parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+ import {parseCompleteEmptyRequest} from '../completion/contracts.ts';
+ import {parseActivityQuery} from '../activity-live/reader.ts';
++import {dedicatedActivitySession} from '../activity-live/dedicated-recent.ts';
+ import { apiError } from '../paper/service.ts';
+ import type { PaperService, PaperOperation, ApiReply } from '../paper/service.ts';
+ import { c04Request, c05Request, c06Request } from '../paper/requests.ts';
+@@ -34,6 +35,11 @@
+     if(card)return {kind:'catalog-card',request:parseCardRequest(card[1],card[2],query)};
+     const settlement=/^\/api\/sessions\/([^/]+)\/settlements$/.exec(path);
+     if(settlement)return {kind:'settlement-activity',request:parseActivityQuery(settlement[1],query)};
++    const recent=/^\/api\/sessions\/([^/]+)\/activity\/recent-confirmed$/.exec(path);
++    if(recent){
++      parseQuery(query,['requestSchemaVersion']);
++      return {kind:'dedicated-recent-activity',sessionId:dedicatedActivitySession(recent[1])};
++    }
+     const activity=/^\/api\/sessions\/([^/]+)\/activity$/.exec(path);
+     if(activity)return {kind:'activity-live',request:parseActivityQuery(activity[1],query)};
+     const completion=/^\/api\/session-completions\/([^/]+)$/.exec(path);
+--- a/apps/api/src/paper/service.ts
++++ b/apps/api/src/paper/service.ts
+@@ -5,6 +5,7 @@
+ import {executeCompletion} from '../completion/service.ts';
+ import type {CompletionOperation} from '../completion/contracts.ts';
+ import {decodeActivityBuy} from '../activity-live/reader.ts';
++import {decodeDedicatedRecent} from '../activity-live/dedicated-recent.ts';
+ import type {ActivityRequest} from '../activity-live/reader.ts';
+ import type { Pool } from 'pg';
+ import { performance } from 'node:perf_hooks';
+@@ -31,6 +32,7 @@
+ export type PaperOperation = CompletionOperation
+   | {kind:'identity'}
+   | {kind:'activity-live';request:ActivityRequest}
++  | {kind:'dedicated-recent-activity';sessionId:string}
+   | {kind:'settlement-activity';request:ActivityRequest}
+   | {kind:'real-trader-resolve'; request:ReturnType<typeof parseResolveRequest>}
+   | {kind:'catalog-list'; request:ListRequest}
+@@ -96,6 +98,11 @@
+           });
+           return {status:200,body:decodeSettlementActivity(result,r)};
+         }
++        if(operation.kind==='dedicated-recent-activity'){
++          const {sessionId}=operation;
++          const result=await tx.call('recent_confirmed_buys_v1',{auth,session_id:sessionId});
++          return {status:200,body:decodeDedicatedRecent(result,sessionId)};
++        }
+         if(operation.kind==='activity-live'){
+           const r=operation.request;
+           return {status:200,body:decodeActivityBuy(await tx.call('buy_activity_read_v1',{auth,session_id:r.sessionId,after_sequence:r.afterSequence,limit:r.limit}),r)};
+--- a/apps/api/src/storage/transaction.ts
++++ b/apps/api/src/storage/transaction.ts
+@@ -3,7 +3,7 @@
+ import type { Pool, PoolClient, QueryConfig, QueryResult } from 'pg';
+ import { InputError } from '../http/input.ts';
+
+-const functions = ['personal_settlement_activity_v1', 'current_identity', 'real_trader_resolve', 'catalog_read', 'c04_save', 'c05_validate', 'c06_prepare',
++const functions = ['recent_confirmed_buys_v1', 'personal_settlement_activity_v1', 'current_identity', 'real_trader_resolve', 'catalog_read', 'c04_save', 'c05_validate', 'c06_prepare',
+   'c06_finish', 'q03_draft', 'q04_session', 'buy_session_read_v1', 'limitless_buy_read_v1', 'limitless_buy_read_v2', 'buy_activity_read_v1', 'live_buy_reserve_v1', 'live_buy_settle_v1', 'live_buy_lookup_v1', 'q05_command', 'activity_read_live_v1', 'complete_empty_v1', 'complete_empty_lookup_v1'] as const;
+ export type PolygonFunction = typeof functions[number];
+ export type TransactionMode = 'read' | 'command' | 'single-command';
+--- a/gateway_core.py
++++ b/gateway_core.py
+@@ -35,6 +35,7 @@
+     ('GET', r'/api/sessions/current'),
+     ('GET', rf'/api/sessions/{UUID}'),
+     ('GET', rf'/api/sessions/{UUID}/activity'),
++    ('GET', r'/api/sessions/(?:2d3c94e5-31f0-42fb-a93e-0b822f602cc1|a43fb6ea-3855-4dc2-a43e-dfabad9887f1)/activity/recent-confirmed'),
+     ('GET', rf'/api/sessions/{UUID}/settlements'),
+     ('POST', rf'/api/sessions/{UUID}/complete-empty'),
+     ('GET', rf'/api/session-completions/{UUID}'),
+--- /dev/null
++++ b/apps/api/src/activity-live/dedicated-recent.ts
+@@ -0,0 +1,56 @@
++import {exactObject, InputError, positiveVersion, uuid, validUnicode} from '../http/input.ts';
++import {StorageRecordUnavailable} from '../storage/transaction.ts';
++
++const sessions = new Set([
++  '2d3c94e5-31f0-42fb-a93e-0b822f602cc1',
++  'a43fb6ea-3855-4dc2-a43e-dfabad9887f1',
++]);
++
++export function dedicatedActivitySession(value: string): string {
++  if (!sessions.has(value)) throw new InputError(404, 'RESOURCE_NOT_FOUND');
++  return value;
++}
++
++function quantity(value: unknown): boolean {
++  const {n, d} = exactObject(value, ['n', 'd']);
++  return typeof n === 'string' && /^(?:0|[1-9][0-9]{0,255})$/.test(n)
++    && typeof d === 'string' && /^[1-9][0-9]{0,255}$/.test(d);
++}
++
++function label(value: unknown, limit: number): boolean {
++  return typeof value === 'string' && validUnicode(value)
++    && value.trim().length > 0 && [...value].length <= limit && !/\p{Cc}/u.test(value);
++}
++
++function timestamp(value: unknown): boolean {
++  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
++    && new Date(value).toISOString() === value;
++}
++
++export function decodeDedicatedRecent(value: unknown, sessionId: string): Record<string, unknown> {
++  try {
++    const reply = exactObject(value, ['http', 'schemaVersion', 'sessionId', 'recentConfirmed']);
++    if (reply.http !== 200 || reply.schemaVersion !== 'paper-recent-confirmed-buys-v1'
++      || !sessions.has(sessionId) || reply.sessionId !== sessionId
++      || !Array.isArray(reply.recentConfirmed) || reply.recentConfirmed.length > 1) throw new Error();
++    for (const rawItem of reply.recentConfirmed) {
++      const row = exactObject(rawItem, [
++        'kind', 'venue', 'executionId', 'settledAt', 'snapshotId', 'snapshotVersion',
++        'conditionId', 'tokenId', 'marketTitle', 'outcome', 'quantity', 'notional',
++        'cashFee', 'quantityFee', 'cashDebited', 'unit',
++      ]);
++      if (row.kind !== 'virtual_purchase' || row.venue !== 'polymarket' || row.unit !== 'virtual_USD'
++        || !uuid(row.executionId) || !uuid(row.snapshotId) || !positiveVersion(row.snapshotVersion)
++        || !timestamp(row.settledAt) || typeof row.conditionId !== 'string'
++        || !/^0x[0-9a-f]{64}$/.test(row.conditionId) || typeof row.tokenId !== 'string'
++        || !/^[1-9][0-9]{0,77}$/.test(row.tokenId)
++        || ![row.quantity,row.notional,row.cashFee,row.quantityFee,row.cashDebited].every(quantity)
++        || !((row.marketTitle === null && row.outcome === null)
++          || (label(row.marketTitle,2048) && label(row.outcome,256)))) throw new Error();
++    }
++    const {schemaVersion, recentConfirmed} = reply;
++    return {schemaVersion, sessionId, recentConfirmed};
++  } catch {
++    throw new StorageRecordUnavailable();
++  }
++}
