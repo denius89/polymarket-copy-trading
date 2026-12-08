@@ -1,0 +1,484 @@
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -7,6 +7,8 @@
+ import {copy, getInitialLocale} from './i18n';
+ import {OwnTestCode, type OwnTestCodeHandle} from './OwnTestCode';
+ import {PaperActivity} from './PaperActivity';
++import {ClosedPairAccountPanel} from './ClosedPairAccount';
++import {isClosedPairSession} from './closedPairRecent';
+ import {amount,BuyFinancialSummary,BuyOpenPositions} from './BuyFinancialSummary';
+ import {ManualClose} from './ManualClose';
+ import type {BuySession} from './buySession';
+@@ -507,6 +509,11 @@
+       : <Button variant="secondary" disabled={busy} onClick={()=>void recover()}>{busy?t.loading:t.checkOutcome}</Button>)}<p className="web-meta">{locale==='ru'?'Коды и адрес не сохраняются в браузере после закрытия страницы.':'Codes and the address are not stored after closing this page.'}</p></div></Frame>;
+ }
+ const personalDemoOnly=import.meta.env.VITE_SHADOW_PERSONAL_DEMO==='1';
++function closedPairAccountSession(data:CurrentSessionResponse|null) {
++  const sessionId=data?.buySession?.sessionId??data?.session?.summary.sessionId;
++  return personalDemoOnly&&import.meta.env.VITE_SHADOW_CLOSED_PAIR_ACTIVITY==='1'
++    &&sessionId&&isClosedPairSession(sessionId)?sessionId:undefined;
++}
+
+ function useCurrentSessionRead() {
+   const {loggedIn}=useSession();
+@@ -643,6 +650,10 @@
+     ? copyingState?copyingStatusText[copyingState]:['Статус копирования недоступен','Copying status is unavailable']
+     : copyingStatusText.not_armed;
+   const demo=usePublicDemo(!personalDemoOnly);
++  const closedPairSession=closedPairAccountSession(data);
++  if(closedPairSession)return <Frame title={t.home} subtitle={t.demo} className="web-home-page">
++    <ClosedPairAccountPanel sessionId={closedPairSession} locale={locale} kind="home"/>
++  </Frame>;
+   if(isLimitlessPersonalSession(session)){
+     return <Frame title={t.home} subtitle={t.demo} className="web-home-page">
+       <SessionReadState loading={loading} error={error} onRetry={reload}>
+@@ -753,6 +764,10 @@
+   const session=data?.session;
+   const buySession=data?.buySession;
+   const isPositions=kind==='positions';
++  const closedPairSession=closedPairAccountSession(data);
++  if(isPositions&&closedPairSession)return <Frame title={t.positions} subtitle={t.demo} className="web-list-page">
++    <ClosedPairAccountPanel sessionId={closedPairSession} locale={locale} kind="positions"/>
++  </Frame>;
+   if(isLimitlessPersonalSession(session)){
+     const snapshot=data?.limitlessBuy??null;
+     const trader=session.summary.traderDisplayName;
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -245,7 +245,7 @@
+ }
+
+ export async function readPaperActivity(sessionId:string, afterSequence:string, signal?:AbortSignal, limit=50):Promise<PaperActivityResponse> {
+-  if(!uuidValue(sessionId)||!sequenceValue(afterSequence))throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
++  if(!uuidValue(sessionId)||(afterSequence!=='latest'&&!sequenceValue(afterSequence)))throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
+   const params=new URLSearchParams({requestSchemaVersion:'v1',afterSequence,limit:String(limit)});
+   const {data}=await api<unknown>(`/api/sessions/${sessionId}/activity?${params}`,{},{signal});
+   const invalid=()=>new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
+@@ -285,10 +285,11 @@
+   if(!items.every(item=>validPaperActivityItem(item,version!=='paper-source-activity-v1',expectedTrader,liveBuy))||
+     !['not_armed','observing','source_unavailable','reconciliation_required','stopped'].includes(String(observation.status))||
+     !nullableTimestamp(observation.armedAt)||!nullableTimestamp(observation.lastObservedAt)||
+-    observation.completeness!=='unproven'||page.afterSequence!==afterSequence||
++    observation.completeness!=='unproven'||!sequenceValue(page.afterSequence)||
++    (afterSequence!=='latest'&&page.afterSequence!==afterSequence)||
+     !sequenceValue(page.nextAfterSequence)||!sequenceValue(page.highWatermark)||typeof page.hasMore!=='boolean')
+     throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
+-  let last=afterSequence;
++  let last=page.afterSequence;
+   for(const item of items){
+     if(BigInt(item.sequence)<=BigInt(last))throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
+     last=item.sequence;
+--- /dev/null
++++ b/src/ClosedPairAccount.tsx
+@@ -0,0 +1,111 @@
++import React, {useEffect,useState} from 'react';
++import {Button,Card,Notice} from '@cct/ui';
++import {Link,useLocation} from 'react-router-dom';
++import {ApiError,api,getSelectedLoginId,type Locale} from './api';
++import {amount,BuyFinancialSummary,BuyOpenPositions,type BuyPosition} from './BuyFinancialSummary';
++import {decodeClosedPairRecent,closedPairAccountView,type ClosedPairAccountRead} from './closedPairRecent';
++import {outcomeLabel} from './positionLabels';
++
++export function ClosedPairAccountPanel({sessionId,locale,kind}:{
++  sessionId:string;locale:Locale;kind:'home'|'positions';
++}) {
++  const loginId=getSelectedLoginId();
++  const {pathname}=useLocation();
++  const [read,setRead]=useState<ClosedPairAccountRead>();
++  const [refresh,setRefresh]=useState(0);
++  const tx=(ru:string,en:string)=>locale==='ru'?ru:en;
++
++  useEffect(()=>{
++    if(!loginId)return;
++    const activeLogin=loginId;
++    const controller=new AbortController();
++    let loading=false;
++    const stillCurrent=()=>!controller.signal.aborted&&getSelectedLoginId()===activeLogin;
++    async function load(){
++      if(loading||document.hidden||!stillCurrent())return;
++      loading=true;
++      try{
++        const {data}=await api<unknown>(
++          `/api/sessions/${sessionId}/activity/recent-confirmed?requestSchemaVersion=v1`,
++          {},{signal:controller.signal,loginId:activeLogin});
++        const snapshot=decodeClosedPairRecent(data,sessionId);
++        if(snapshot===null)throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
++        if(stillCurrent())setRead({sessionId,loginId:activeLogin,snapshot});
++      }catch(error){
++        if(stillCurrent())setRead({sessionId,loginId:activeLogin,snapshot:null,
++          authRequired:error instanceof ApiError&&error.status===401});
++      }finally{loading=false;}
++    }
++
++    void load();
++    const timer=window.setInterval(load,10000);
++    document.addEventListener('visibilitychange',load);
++    return()=>{
++      controller.abort();
++      window.clearInterval(timer);
++      document.removeEventListener('visibilitychange',load);
++    };
++  },[sessionId,loginId,refresh]);
++
++  const current=closedPairAccountView(read,sessionId,loginId);
++  if(!loginId||current?.authRequired)return <Notice tone="warning">
++    <Link to="/login" onClick={()=>sessionStorage.setItem('shadow.afterLogin',pathname)}>
++      {tx('Войдите снова','Sign in again')}
++    </Link>
++  </Notice>;
++  if(!current)return <p role="status">{tx('Загружаем данные демо…','Loading demo data…')}</p>;
++  if(!current.snapshot)return <Notice tone="warning">
++    <div className="flex flex-wrap items-center justify-between gap-3">
++      <span>{tx('Не удалось обновить данные демо.','Could not refresh demo data.')}</span>
++      <Button variant="secondary" onClick={()=>setRefresh(value=>value+1)}>{tx('Обновить','Refresh')}</Button>
++    </div>
++  </Notice>;
++
++  const {account,recentConfirmed}=current.snapshot;
++  const metadata=new Map<string,{title:string;outcome:string}|null>();
++  for(const purchase of recentConfirmed){
++    if(!purchase.marketTitle||!purchase.outcome)continue;
++    const key=purchase.conditionId+':'+purchase.tokenId;
++    const existing=metadata.get(key);
++    if(existing===undefined)metadata.set(key,{title:purchase.marketTitle,outcome:purchase.outcome});
++    else if(existing&&(existing.title!==purchase.marketTitle||existing.outcome!==purchase.outcome))metadata.set(key,null);
++  }
++  const positions=account.positions.flatMap<BuyPosition>(position=>{
++    if(!position.cost||!position.reserved)return [];
++    const market=metadata.get(position.conditionId+':'+position.tokenId);
++    return [{...position,cost:position.cost,reserved:position.reserved,venue:'polymarket',
++      marketTitle:position.marketTitle??market?.title??null,outcome:position.outcome??market?.outcome??null}];
++  });
++  const usd=(value:typeof account.cash)=>amount(value,locale,2)+' USD';
++  if(kind==='home')return <Card className="web-home-balance">
++    {account.cashExpenses?<BuyFinancialSummary financial={{cash:account.cash,freeCash:account.available,
++      reservedCash:account.reserved,cashExpenses:account.cashExpenses,positions}} locale={locale}/>:
++      <dl className="web-position-metrics web-buy-facts">
++        <div><dt>{tx('Доступно','Available')}</dt><dd>{usd(account.available)}</dd></div>
++        <div><dt>{tx('В резерве','Reserved')}</dt><dd>{usd(account.reserved)}</dd></div>
++        <div><dt>{tx('Виртуальные деньги на счёте','Virtual cash balance')}</dt><dd>{usd(account.cash)}</dd></div>
++      </dl>}
++    <div className="flex flex-wrap gap-3">
++      <Link className="ui-btn ui-btn-secondary" to="/positions">{tx('Позиции','Positions')}</Link>
++      <Link className="ui-btn ui-btn-secondary" to="/activity">{tx('Активность','Activity')}</Link>
++    </div>
++  </Card>;
++  if(account.cashExpenses)return <Card className="web-list-card"><BuyOpenPositions positions={positions} locale={locale}/></Card>;
++  return <Card className="web-list-card">
++    {account.positions.length===0?
++      <p className="web-empty-list">{tx('Пока нет открытых позиций.','No open positions yet.')}</p>:
++      <ul className="web-history-list web-buy-positions">
++        {account.positions.map(position=>{
++          const key=position.conditionId+':'+position.tokenId;
++          const market=metadata.get(key);
++          return <li key={key}>
++            <h3>{market?.title??tx('Название рынка недоступно','Market title unavailable')}</h3>
++            {market&&<p className="web-meta">{tx('Исход','Outcome')} <strong>{outcomeLabel(market.outcome,locale)}</strong></p>}
++            <dl className="web-position-metrics web-buy-facts">
++              <div><dt>{tx('Количество долей','Number of shares')}</dt><dd>{amount(position.quantity,locale,6)}</dd></div>
++            </dl>
++          </li>;
++        })}
++      </ul>}
++  </Card>;
++}
+--- /dev/null
++++ b/src/closedActivityPager.ts
+@@ -0,0 +1,104 @@
++import {ApiError,readPaperActivity,type PaperActivityItem,type PaperActivityResponse} from './api';
++
++const pageSize=50n;
++const pageStart=(end:bigint)=>end>pageSize?end-pageSize:0n;
++
++export interface ClosedActivityPage {
++  data:PaperActivityResponse;
++  hasEarlier:boolean;
++  loadingEarlier:boolean;
++}
++
++export function closedActivityPager(
++  sessionId:string, signal:AbortSignal,
++  publish:(page:ClosedActivityPage)=>void, fail:(error:unknown)=>void,
++  visible:()=>boolean, read=readPaperActivity,
++) {
++  let latest:PaperActivityResponse|undefined;
++  let lower=0n, upper=0n;
++  let entries=new Map<string,PaperActivityItem>();
++  let busy=false;
++  let useLatest=true;
++  const invalid=()=>new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
++
++  async function checkedPage(after:bigint|'latest',count:bigint) {
++    const response=await read(sessionId,String(after),signal,Number(count));
++    const high=BigInt(response.page.highWatermark);
++    const start=after==='latest'?pageStart(high):after;
++    const expected=high-start<count?high-start:count;
++    if(response.sessionId!==sessionId||response.page.afterSequence!==String(start)
++      ||expected<0n||BigInt(response.items.length)!==expected
++      ||BigInt(response.page.nextAfterSequence)!==start+expected
++      ||response.items.some((item,index)=>BigInt(item.sequence)!==start+BigInt(index)+1n))throw invalid();
++    return response;
++  }
++
++  async function tail() {
++    if(useLatest){
++      try{return await checkedPage('latest',pageSize);}
++      catch(error){
++        if(!(error instanceof ApiError)||error.status!==400)throw error;
++        useLatest=false;
++      }
++    }
++    const first=await checkedPage(0n,1n);
++    if(!first.page.hasMore||signal.aborted)return first;
++    return checkedPage(pageStart(BigInt(first.page.highWatermark)),pageSize);
++  }
++
++  function merge(page:PaperActivityResponse, current:Map<string,PaperActivityItem>) {
++    const next=new Map(current);
++    const ids=new Map(Array.from(next.values(),item=>[item.activityId,item.sequence]));
++    for(const item of page.items){
++      const bySequence=next.get(item.sequence);
++      const byId=ids.get(item.activityId);
++      if((bySequence&&bySequence.activityId!==item.activityId)||(byId&&byId!==item.sequence))throw invalid();
++      next.set(item.sequence,item);
++      ids.set(item.activityId,item.sequence);
++    }
++    return next;
++  }
++
++  function display(loadingEarlier=false) {
++    if(!latest||signal.aborted)return;
++    const items=[...entries.values()].sort((a,b)=>a.sequence===b.sequence?0:BigInt(a.sequence)<BigInt(b.sequence)?-1:1);
++    publish({data:{...latest,items},hasEarlier:lower>0n,loadingEarlier});
++  }
++
++  async function refresh() {
++    if(busy||signal.aborted||!visible())return;
++    busy=true;
++    try{
++      const next=await tail();
++      if(signal.aborted)return;
++      const after=BigInt(next.page.afterSequence);
++      const end=BigInt(next.page.nextAfterSequence);
++      if(end<upper||(latest&&BigInt(next.page.highWatermark)<BigInt(latest.page.highWatermark)))throw invalid();
++      const replace=!latest||after>upper;
++      entries=merge(next,replace?new Map():entries);
++      if(replace||after<lower)lower=after;
++      upper=end;
++      latest=next;
++      display();
++      fail(null);
++    }catch(error){if(!signal.aborted)fail(error);}
++    finally{busy=false;}
++  }
++
++  async function loadEarlier() {
++    if(busy||signal.aborted||!latest||lower===0n)return;
++    busy=true;
++    display(true);
++    try{
++      const after=pageStart(lower);
++      const previous=await checkedPage(after,lower-after);
++      if(signal.aborted)return;
++      if(BigInt(previous.page.nextAfterSequence)!==lower||BigInt(previous.page.highWatermark)<upper)throw invalid();
++      entries=merge(previous,entries);
++      lower=after;
++      fail(null);
++    }catch(error){if(!signal.aborted)fail(error);}
++    finally{busy=false;display();}
++  }
++  return {refresh,loadEarlier};
++}
+--- a/src/PaperActivity.tsx
++++ b/src/PaperActivity.tsx
+@@ -1,7 +1,9 @@
+-import React, {useEffect,useState} from 'react';
++import React, {useEffect,useRef,useState} from 'react';
+ import {Button,Notice} from '@cct/ui';
+ import {Link,useLocation} from 'react-router-dom';
+-import {ApiError,readPaperActivity,type Locale,type PaperActivityResponse,type PaperActivitySkipReason} from './api';
++import {ApiError,api,getSelectedLoginId,readPaperActivity,type Locale,type PaperActivityResponse,type PaperActivitySkipReason} from './api';
++import {decodeClosedPairRecent,isClosedPairSession,unarchivedPurchases,type ClosedPairPurchase} from './closedPairRecent';
++import {closedActivityPager,type ClosedActivityPage} from './closedActivityPager';
+ import {marketTitle,outcomeLabel} from './positionLabels';
+ import {amount} from './BuyFinancialSummary';
+ import {MarketHeading} from './MarketHeading';
+@@ -57,7 +59,14 @@
+ }) {
+   const publicDemo=usePublicDemo(!personalOnly);
+   const demoEvents=publicDemo.snapshot?.events??[];
+-  const [data,setData]=useState<PaperActivityResponse|null>(null);
++  const showClosedPair=import.meta.env.VITE_SHADOW_CLOSED_PAIR_ACTIVITY==='1'&&personalOnly&&!limitless
++    &&sessionId!==undefined&&isClosedPairSession(sessionId);
++  const recentLogin=showClosedPair?getSelectedLoginId():null;
++  const [regularData,setData]=useState<PaperActivityResponse|null>(null);
++  const [closedPage,setClosedPage]=useState<{loginId:string;sessionId:string;page:ClosedActivityPage}|null>(null);
++  const pagerRef=useRef<ReturnType<typeof closedActivityPager>|null>(null);
++  const closed=closedPage&&closedPage.loginId===recentLogin&&closedPage.sessionId===sessionId?closedPage.page:null;
++  const data=showClosedPair?closed?.data??null:regularData;
+   const [error,setError]=useState<unknown>(null);
+   const [refresh,setRefresh]=useState(0);
+   const [venueFilter,setVenueFilter]=useState('all');
+@@ -127,6 +136,29 @@
+     if(!sessionId)return;
+     const activeSessionId=sessionId;
+     const controller=new AbortController();
++    if(showClosedPair){
++      if(!recentLogin)return;
++      const activeLogin=recentLogin;
++      const current=()=>getSelectedLoginId()===activeLogin;
++      const pager=closedActivityPager(activeSessionId,controller.signal,
++        page=>{if(current())setClosedPage({loginId:activeLogin,sessionId:activeSessionId,page});},
++        failure=>{if(current()){
++          setError(failure);
++          if(failure instanceof ApiError&&(failure.status===401||failure.status===404))setClosedPage(null);
++        }},
++        ()=>!document.hidden&&current());
++      const load=()=>void pager.refresh();
++      pagerRef.current=pager;
++      load();
++      const interval=window.setInterval(load,30000);
++      document.addEventListener('visibilitychange',load);
++      return()=>{
++        controller.abort();
++        pagerRef.current=null;
++        window.clearInterval(interval);
++        document.removeEventListener('visibilitychange',load);
++      };
++    }
+     let cursor='0';
+     const loaded=new Map<string,PaperActivityResponse['items'][number]>();
+     let loading=false;
+@@ -156,11 +188,47 @@
+       window.clearInterval(interval);
+       document.removeEventListener('visibilitychange',load);
+     };
+-  },[sessionId,refresh]);
++  },[sessionId,refresh,showClosedPair,recentLogin]);
++  const [recentRead,setRecentRead]=useState<{
++    sessionId:string;loginId:string;items:ClosedPairPurchase[];failed:boolean;
++  }|null>(null);
++  useEffect(()=>{
++    if(!showClosedPair||!sessionId||!recentLogin)return;
++    const activeSession=sessionId;
++    const activeLogin=recentLogin;
++    const controller=new AbortController();
++    let loading=false;
++    async function loadRecent(){
++      if(loading||document.hidden)return;
++      loading=true;
++      try{
++        const {data:response}=await api<unknown>(
++          `/api/sessions/${activeSession}/activity/recent-confirmed?requestSchemaVersion=v1`,
++          {},{signal:controller.signal,loginId:activeLogin});
++        const decoded=decodeClosedPairRecent(response,activeSession);
++        if(decoded===null)throw new ApiError(502,'INVALID_ACTIVITY_RESPONSE');
++        if(!controller.signal.aborted&&getSelectedLoginId()===activeLogin)
++          setRecentRead({sessionId:activeSession,loginId:activeLogin,items:decoded.recentConfirmed,failed:false});
++      }catch{
++        if(!controller.signal.aborted&&getSelectedLoginId()===activeLogin)
++          setRecentRead({sessionId:activeSession,loginId:activeLogin,items:[],failed:true});
++      }finally{loading=false;}
++    }
++    void loadRecent();
++    const interval=window.setInterval(loadRecent,30000);
++    document.addEventListener('visibilitychange',loadRecent);
++    return()=>{
++      controller.abort();
++      window.clearInterval(interval);
++      document.removeEventListener('visibilitychange',loadRecent);
++    };
++  },[showClosedPair,sessionId,recentLogin,refresh]);
++  const recent=showClosedPair&&recentRead&&recentRead.sessionId===sessionId&&recentRead.loginId===recentLogin?recentRead:null;
+
+   const networkPurchases=manualSessionId?[]:publicDemo.snapshot?.networkPurchases??[];
+   const {titles,activityCategories}=useActivityMarketMetadata(locale,
+-    demoEvents.length>0||networkPurchases.length>0||Boolean(publicDemo.snapshot?.settlements.length||publicDemo.snapshot?.sales.length)||(data?.items.some(item=>Boolean(item.trade.marketTitle))??false));
++    demoEvents.length>0||networkPurchases.length>0||Boolean(publicDemo.snapshot?.settlements.length||publicDemo.snapshot?.sales.length)||(data?.items.some(item=>Boolean(item.trade.marketTitle))??false)
++      ||(recent?.items.some(item=>Boolean(item.marketTitle))??false));
+   const status=data?.observation.status;
+   const coverageGap=data?.observation.coverageGap;
+   const session=data?.session;
+@@ -178,7 +246,7 @@
+     source:{kind:'session'; event:SessionEvent}|{kind:'demo'; event:PublicDemoEvent}|
+       {kind:'close'; event:PublicDemoSettlement|PublicDemoSale}|{kind:'manual';event:ManualSale}|
+       {kind:'network';event:NetworkPurchase}|{kind:'personal-settlement';event:PersonalSettlement}|
+-      {kind:'personal-limitless';event:LimitlessActivity}|{kind:'personal-limitless-skip';event:LimitlessSkippedActivity};
++      {kind:'recent-confirmed';event:ClosedPairPurchase}|{kind:'personal-limitless';event:LimitlessActivity}|{kind:'personal-limitless-skip';event:LimitlessSkippedActivity};
+   };
+   const rows:ActivityRow[]=(data?.items??[]).map(item=>({
+     id:item.activityId, venue:item.source.venueCode,
+@@ -188,6 +256,11 @@
+     title:item.trade.marketTitle,condition:item.trade.conditionId,outcome:item.trade.outcome,buy:item.trade.side==='BUY',
+     source:{kind:'session',event:item},
+   }));
++  for(const event of unarchivedPurchases(data?.items??[],recent?.items??[])){
++    rows.push({id:'recent-'+event.executionId,venue:'polymarket',at:event.settledAt,status:'filled',
++      name:traderName??tx('Личная демо-сессия','Personal demo session'),title:event.marketTitle,
++      condition:event.conditionId,outcome:event.outcome,buy:true,source:{kind:'recent-confirmed',event}});
++  }
+   for(const event of demoEvents){
+     rows.push({id:'demo-'+event.venue+'-'+event.id,venue:event.venue,at:new Date(event.at*1000).toISOString(),
+       status:event.reason?'skipped':'filled',name:event.trader,title:event.market,condition:event.condition??null,
+@@ -263,6 +336,9 @@
+   return <>
+     {settlementRead?.sessionId===settlementSessionId&&settlementRead?.failed&&<p role="status" className="web-meta">
+       {tx('Не удалось обновить выплаты.','Could not refresh payouts.')}
++    </p>}
++    {recent?.failed&&<p role="status" className="web-meta">
++      {tx('Не удалось обновить подтверждённые покупки.','Could not refresh confirmed purchases.')}
+     </p>}
+     {manualUnavailable&&<p role="status" className="web-meta">
+       {tx('Не удалось загрузить ручные продажи.','Could not load manual sales.')}
+@@ -338,6 +414,7 @@
+               const manual=row.source.kind==='manual'?row.source.event:null;
+               const personalSettlement=row.source.kind==='personal-settlement'?row.source.event:null;
+               const network=row.source.kind==='network'?row.source.event:null;
++              const confirmed=row.source.kind==='recent-confirmed'?row.source.event:null;
+               const limitlessBuy=row.source.kind==='personal-limitless'?row.source.event:null;
+               const limitlessSkip=row.source.kind==='personal-limitless-skip'?row.source.event:null;
+               const saleLabel=manual?tx('Продано вручную','Sold manually'):settlement?.kind==='sale'&&settlement.remaining>0
+@@ -355,7 +432,8 @@
+               const observedBuyWithoutTitle=!title&&row.buy&&decision?.status==='skipped'&&decision.detailCode==='copy_decision_unavailable';
+               const fallbackTitle=personalSettlement?tx('Расчёт рынка','Market settlement'):manual?tx('Ручная продажа','Manual sale'):
+                 observedSaleWithoutTitle?tx('Продажа трейдера','Trader sale'):
+-                  observedBuyWithoutTitle?tx('Покупка трейдера','Trader buy'):tx('Рынок не подтверждён','Market unverified');
++                  observedBuyWithoutTitle?tx('Покупка трейдера','Trader buy'):
++                    confirmed?tx('Виртуальная покупка','Virtual purchase'):tx('Рынок не подтверждён','Market unverified');
+               const hasDetails=!decision||decision.status!=='pending'||decision.copy.reservedCash!==null;
+               return <li key={row.id}>
+                 <div className="web-history-detail">
+@@ -373,6 +451,7 @@
+                     {row.outcome&&<span>{tx('Исход','Outcome')} <strong>{outcomeLabel(row.outcome,locale)}</strong></span>}
+                     <time dateTime={row.at}>{time.format(new Date(row.at))}</time>
+                     <span className="web-trader-badge" data-status={row.status==='reverted'?'skipped':row.status}>{label}</span>
++                    {confirmed&&<span>{tx('Списано','Debited')} <strong>{amount(confirmed.cashDebited,locale,2)} USD</strong></span>}
+                     {limitlessBuy&&row.status==='filled'&&<span>{tx('Списано','Debited')} <strong>{amount({n:limitlessBuy.debitMicros,d:'1000000'},locale,2)} USD</strong></span>}
+                     {settlement&&<span>{tx('Итоговый PnL','Realized PnL')} <strong className={pnlClass}>{pnlMoney.format(settlement.pnl/1e6)} USD</strong></span>}
+                     {personalSettlement&&<span>{tx('Итоговый PnL','Realized PnL')} <strong>{signedMoney(personalSettlement.pnl,locale)}</strong></span>}
+@@ -384,7 +463,13 @@
+                   </div>
+                 </div>
+                 <div id={detailsId} className="web-paper-activity-explanation" hidden={!isExpanded}>
+-                  {limitlessSkip?<p className="web-meta">{tx(...limitlessReasons[limitlessSkip.reason])}</p>:limitlessBuy?(row.status==='reverted'?<p className="web-meta">{tx('Резерв возвращён в доступный баланс.','The reserve was released to the available balance.')}</p>:
++                  {confirmed?<dl className="web-position-metrics web-buy-facts">
++                      <div><dt>{tx('Долей','Shares')}</dt><dd>{amount(confirmed.quantity,locale,6)}</dd></div>
++                      <div><dt>{tx('Сумма покупки','Purchase amount')}</dt><dd>{amount(confirmed.notional,locale,2)} USD</dd></div>
++                      <div><dt>{tx('Денежная комиссия','Cash fee')}</dt><dd>{amount(confirmed.cashFee,locale,2)} USD</dd></div>
++                      {confirmed.quantityFee.n!=='0'&&<div><dt>{tx('Комиссия в долях','Fee in shares')}</dt>
++                        <dd>{amount(confirmed.quantityFee,locale,6)}</dd></div>}
++                    </dl>:limitlessSkip?<p className="web-meta">{tx(...limitlessReasons[limitlessSkip.reason])}</p>:limitlessBuy?(row.status==='reverted'?<p className="web-meta">{tx('Резерв возвращён в доступный баланс.','The reserve was released to the available balance.')}</p>:
+                     <dl className="web-position-metrics web-buy-facts">
+                       <div><dt>{row.status==='pending'?tx('Долей ожидает подтверждения','Shares awaiting confirmation'):tx('Долей','Shares')}</dt>
+                         <dd>{amount({n:limitlessBuy.quantityMicros,d:'1000000'},locale,6)}</dd></div>
+@@ -454,6 +539,10 @@
+         </nav>}
+       </>}
+     </>}
++    {closed?.hasEarlier&&<Button variant="secondary" disabled={closed.loadingEarlier}
++      onClick={()=>void pagerRef.current?.loadEarlier()}>
++      {closed.loadingEarlier?tx('Загружаем…','Loading…'):tx('Показать более ранние события','Load earlier events')}
++    </Button>}
+     {coverageGap&&<details className="mt-4 web-meta">
+       <summary className="cursor-pointer">{tx('История копирования','Copying history')}</summary>
+       <p className="mt-2">{tx(

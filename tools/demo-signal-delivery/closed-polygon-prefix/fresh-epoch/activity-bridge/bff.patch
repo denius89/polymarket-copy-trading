@@ -132,7 +132,7 @@
      ('GET', rf'/api/session-completions/{UUID}'),
 --- /dev/null
 +++ b/apps/api/src/activity-live/dedicated-recent.ts
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,81 @@
 +import {exactObject, InputError, positiveVersion, uuid, validUnicode} from '../http/input.ts';
 +import {StorageRecordUnavailable} from '../storage/transaction.ts';
 +
@@ -162,17 +162,20 @@
 +    && new Date(value).toISOString() === value;
 +}
 +
-+function decodeAccount(value: unknown): Record<string, unknown> {
-+  const account=exactObject(value,['snapshotId','snapshotVersion','cash','available','reserved','positions']);
++function decodeAccount(value: unknown, full: boolean): Record<string, unknown> {
++  const account=exactObject(value,['snapshotId','snapshotVersion','cash','available','reserved','positions',...(full?['cashExpenses']:[])]);
 +  if(!uuid(account.snapshotId)||!positiveVersion(account.snapshotVersion)
 +    ||![account.cash,account.available,account.reserved].every(quantity)
-+    ||!Array.isArray(account.positions)||account.positions.length>200)throw new Error();
++    ||(full&&!quantity(account.cashExpenses))||!Array.isArray(account.positions)||account.positions.length>200)throw new Error();
 +  const positions=new Set<string>();
 +  for(const entry of account.positions){
-+    const position=exactObject(entry,['conditionId','tokenId','quantity']);
++    const position=exactObject(entry,['conditionId','tokenId','quantity',...(full?['cost','reserved','marketTitle','outcome']:[])]);
 +    if(typeof position.conditionId!=='string'||!/^0x[0-9a-f]{64}$/.test(position.conditionId)
 +      ||typeof position.tokenId!=='string'||!/^[1-9][0-9]{0,77}$/.test(position.tokenId)
-+      ||!quantity(position.quantity)||(position.quantity as {n:string}).n==='0')throw new Error();
++      ||!quantity(position.quantity)||(full&&(!quantity(position.cost)||!quantity(position.reserved)
++        ||!((position.marketTitle===null&&position.outcome===null)
++          ||(label(position.marketTitle,2048)&&label(position.outcome,256)))))
++      ||((position.quantity as {n:string}).n==='0'&&(!full||(position.reserved as {n:string}).n==='0')))throw new Error();
 +    const key=position.conditionId+':'+position.tokenId;
 +    if(positions.has(key))throw new Error();
 +    positions.add(key);
@@ -183,7 +186,8 @@
 +export function decodeDedicatedRecent(value: unknown, sessionId: string): Record<string, unknown> {
 +  try {
 +    const reply = exactObject(value, ['http', 'schemaVersion', 'sessionId', 'recentConfirmed', 'account']);
-+    if (reply.http !== 200 || reply.schemaVersion !== 'paper-closed-pair-activity-v1'
++    const full=reply.schemaVersion==='paper-closed-pair-activity-v2';
++    if (reply.http !== 200 || (!full&&reply.schemaVersion !== 'paper-closed-pair-activity-v1')
 +      || !sessions.has(sessionId) || reply.sessionId !== sessionId
 +      || !Array.isArray(reply.recentConfirmed) || reply.recentConfirmed.length > 50) throw new Error();
 +    const executions = new Set<string>();
@@ -205,7 +209,7 @@
 +      executions.add(row.executionId);
 +    }
 +    const {schemaVersion, recentConfirmed} = reply;
-+    return {schemaVersion, sessionId, recentConfirmed, account:decodeAccount(reply.account)};
++    return {schemaVersion, sessionId, recentConfirmed, account:decodeAccount(reply.account,full)};
 +  } catch {
 +    throw new StorageRecordUnavailable();
 +  }

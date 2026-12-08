@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {decodeClosedPairRecent, isClosedPairSession, unarchivedPurchases} from './src/closedPairRecent.ts';
+import {closedPairAccountView, decodeClosedPairRecent, isClosedPairSession, unarchivedPurchases} from './src/closedPairRecent.ts';
 
 const sessionId='2d3c94e5-31f0-42fb-a93e-0b822f602cc1';
 const otherSessionId='a43fb6ea-3855-4dc2-a43e-dfabad9887f1';
@@ -24,6 +24,19 @@ assert.equal(decodeClosedPairRecent({...response,account:{...account,positions:[
 assert.equal(decodeClosedPairRecent(response,otherSessionId),null);
 assert.equal(decodeClosedPairRecent({...response,recentConfirmed:[item,item]},sessionId),null);
 assert.equal(decodeClosedPairRecent({...response,recentConfirmed:[{...item,cashDebited:{n:'1',d:'0'}}]},sessionId),null);
+const fullPosition={...account.positions[0],cost:amount,reserved:amount,marketTitle:'Market',outcome:'Yes'};
+const pending={...fullPosition,tokenId:'43',quantity:{n:'0',d:'1'},marketTitle:null,outcome:null};
+const full={...response,schemaVersion:'paper-closed-pair-activity-v2',account:{
+  ...account,cashExpenses:amount,positions:[fullPosition,pending],
+}};
+const decoded=decodeClosedPairRecent(full,sessionId);
+assert.deepEqual(decoded.account,full.account);
+assert.equal(decodeClosedPairRecent({...full,account:{...full.account,positions:[{...fullPosition,outcome:null}]}},sessionId),null);
+assert.equal(decodeClosedPairRecent({...full,account:{...full.account,positions:[{...pending,reserved:pending.quantity}]}},sessionId),null);
+const accountRead={sessionId,loginId:'login-a',snapshot:decoded};
+assert.equal(closedPairAccountView(accountRead,sessionId,'login-a'),accountRead);
+assert.equal(closedPairAccountView(accountRead,sessionId,'login-b'),undefined);
+assert.equal(closedPairAccountView(accountRead,otherSessionId,'login-a'),undefined);
 const existing=[{sequence:'13', decision:{status:'filled',copy:{executionId}}},
   {sequence:'14',decision:{status:'pending'}}];
 const before=structuredClone(existing);

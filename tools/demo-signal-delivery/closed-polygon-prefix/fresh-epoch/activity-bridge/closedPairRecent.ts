@@ -32,12 +32,25 @@ export interface ClosedPairAccount {
   cash:MoneyValue;
   available:MoneyValue;
   reserved:MoneyValue;
-  positions:{conditionId:string;tokenId:string;quantity:MoneyValue}[];
+  cashExpenses?:MoneyValue;
+  positions:{conditionId:string;tokenId:string;quantity:MoneyValue;cost?:MoneyValue;reserved?:MoneyValue;
+    marketTitle?:string|null;outcome?:string|null}[];
 }
 
 export interface ClosedPairActivity {
   account:ClosedPairAccount;
   recentConfirmed:ClosedPairPurchase[];
+}
+
+export interface ClosedPairAccountRead {
+  sessionId:string;
+  loginId:string;
+  snapshot:ClosedPairActivity|null;
+  authRequired?:boolean;
+}
+
+export function closedPairAccountView(read:ClosedPairAccountRead|undefined,sessionId:string,loginId:string|null) {
+  return loginId&&read?.sessionId===sessionId&&read.loginId===loginId?read:undefined;
 }
 
 function exact(value: unknown, keys: readonly string[]): value is Record<string,unknown> {
@@ -65,18 +78,23 @@ function token(value:unknown):value is string {
   return typeof value==='string'&&/^[1-9][0-9]{0,77}$/.test(value);
 }
 
-function decodeClosedPairAccount(value:unknown): ClosedPairAccount | null {
-  if(!exact(value,['snapshotId','snapshotVersion','cash','available','reserved','positions'])
+function decodeClosedPairAccount(value:unknown, full:boolean): ClosedPairAccount | null {
+  if(!exact(value,['snapshotId','snapshotVersion','cash','available','reserved','positions',...(full?['cashExpenses']:[])])
     ||!uuid(value.snapshotId)||!version(value.snapshotVersion)
     ||!money(value.cash)||!money(value.available)||!money(value.reserved)
+    ||(full&&!money(value.cashExpenses))
     ||!Array.isArray(value.positions)||value.positions.length>200)return null;
   const {cash,available,reserved}=value;
   if(BigInt(cash.n)*BigInt(available.d)*BigInt(reserved.d)!==
     (BigInt(available.n)*BigInt(reserved.d)+BigInt(reserved.n)*BigInt(available.d))*BigInt(cash.d))return null;
   const positions=new Set<string>();
   for(const position of value.positions){
-    if(!exact(position,['conditionId','tokenId','quantity'])||!condition(position.conditionId)
-      ||!token(position.tokenId)||!money(position.quantity)||position.quantity.n==='0')return null;
+    if(!exact(position,['conditionId','tokenId','quantity',...(full?['cost','reserved','marketTitle','outcome']:[])])
+      ||!condition(position.conditionId)||!token(position.tokenId)||!money(position.quantity))return null;
+    if(full?(!money(position.cost)||!money(position.reserved)
+      ||!((position.marketTitle===null&&position.outcome===null)
+        ||(label(position.marketTitle,2048)&&label(position.outcome,256)))
+      ||(position.quantity.n==='0'&&position.reserved.n==='0')):position.quantity.n==='0')return null;
     const key=position.conditionId+':'+position.tokenId;
     if(positions.has(key))return null;
     positions.add(key);
@@ -86,9 +104,10 @@ function decodeClosedPairAccount(value:unknown): ClosedPairAccount | null {
 
 export function decodeClosedPairRecent(data: unknown, sessionId: string): ClosedPairActivity | null {
   if(!isClosedPairSession(sessionId)||!exact(data,['schemaVersion','sessionId','recentConfirmed','account'])
-    ||data.schemaVersion!=='paper-closed-pair-activity-v1'||data.sessionId!==sessionId
+    ||(data.schemaVersion!=='paper-closed-pair-activity-v1'&&data.schemaVersion!=='paper-closed-pair-activity-v2')
+    ||data.sessionId!==sessionId
     ||!Array.isArray(data.recentConfirmed)||data.recentConfirmed.length>50)return null;
-  const account=decodeClosedPairAccount(data.account);
+  const account=decodeClosedPairAccount(data.account,data.schemaVersion==='paper-closed-pair-activity-v2');
   if(account===null)return null;
   const seen=new Set<string>();
   const purchases: ClosedPairPurchase[]=[];

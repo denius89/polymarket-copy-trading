@@ -59,7 +59,8 @@ CREATE FUNCTION live_buy_core.read_state(sid uuid) RETURNS jsonb LANGUAGE sql AS
  SELECT jsonb_build_object('schemaVersion','paper-buy-core-state-v1','sessionId',session_id,'version',snapshot_version::text,
     'snapshotId','${ownerA}','cash',jsonb_build_object('n',cash::text,'d','1'),
     'freeCash',jsonb_build_object('n',available::text,'d','1'),
-    'reservedCash',jsonb_build_object('n',(cash-available)::text,'d','1'),'positions',positions)
+    'reservedCash',jsonb_build_object('n',(cash-available)::text,'d','1'),
+    'cashExpenses',jsonb_build_object('n',(snapshot_version-1)::text,'d','1'),'positions',positions)
  FROM live_buy_core.fixture_accounts WHERE session_id=sid
 $$;
 CREATE FUNCTION live_buy_core.nonnegative(q jsonb) RETURNS boolean LANGUAGE sql AS $$
@@ -77,7 +78,9 @@ CREATE TABLE polygon_live_activity.observations(session_id uuid,id uuid,sequence
 CREATE TABLE polygon_live_activity.decisions(session_id uuid,observation_id uuid,sequence bigint,id uuid,execution_id uuid);
 CREATE TABLE polygon_live_activity.stream(session_id uuid,high_watermark bigint);
 CREATE FUNCTION polygon_buy.item(polygon_live_activity.observations,polygon_live_activity.decisions) RETURNS jsonb
- LANGUAGE sql AS $$SELECT jsonb_build_object('decision',jsonb_build_object('status','filled','copy',jsonb_build_object('executionId',$2.execution_id)))$$;
+ LANGUAGE sql AS $$SELECT jsonb_build_object(
+   'decision',jsonb_build_object('status','filled','copy',jsonb_build_object('executionId',$2.execution_id)),
+   'trade',jsonb_build_object('conditionId','0x'||repeat('0',64),'tokenId','42','marketTitle','Archived market','outcome','Yes'))$$;
 CREATE FUNCTION live_buy_core.addq(a jsonb,b jsonb) RETURNS jsonb LANGUAGE sql AS $$SELECT jsonb_build_object('n',((a->>'n')::int+(b->>'n')::int)::text,'d','1')$$;
 CREATE FUNCTION live_buy_core.negq(a jsonb) RETURNS jsonb LANGUAGE sql AS $$SELECT jsonb_build_object('n',(-(a->>'n')::int)::text,'d','1')$$;
 CREATE FUNCTION live_buy_core.subq(a jsonb,b jsonb) RETURNS jsonb LANGUAGE sql AS $$SELECT live_buy_core.addq(a,live_buy_core.negq(b))$$;
@@ -142,7 +145,8 @@ const addExecution=async(n,archived=false)=>{
     INSERT INTO live_buy_core.journal_entries VALUES ('${a}','${intent}','virtual_USD','paper_cash','${posted}');
     UPDATE live_buy_core.fixture_accounts SET cash=cash-20,available=available-20,snapshot_version=${version},
       positions=jsonb_build_array(jsonb_build_object('conditionId','${condition}','tokenId','42',
-        'quantity',jsonb_build_object('n',((200-cash)/10+2)::text,'d','1')))
+        'quantity',jsonb_build_object('n',((200-cash)/10+2)::text,'d','1'),
+        'cost',jsonb_build_object('n',(220-cash)::text,'d','1'),'reserved','${zero}'::jsonb))
     WHERE session_id='${a}';`);
   if(archived) await db.exec(`
     INSERT INTO polygon_live_activity.observations VALUES ('${a}','${observation}',${n},'{}','${raw}','accepted');
@@ -161,7 +165,7 @@ const call=async(owner,sid,readonly=true)=>{
   finally{await db.exec('ROLLBACK');}
 };
 const empty=await call(ownerA,a);
-assert.equal(empty.schemaVersion,'paper-closed-pair-activity-v1');
+assert.equal(empty.schemaVersion,'paper-closed-pair-activity-v2');
 assert.deepEqual(empty.recentConfirmed,[]);
 assert.deepEqual(empty.account.available,{n:'200',d:'1'});
 assert.deepEqual(empty.account.positions,[]);
@@ -187,6 +191,9 @@ const combined=await call(ownerA,a);
 assert.deepEqual(combined.recentConfirmed.map(row=>row.executionId),[ids(7)[2],ids(5)[2]]);
 assert.deepEqual(combined.account.available,{n:'160',d:'1'});
 assert.deepEqual(combined.account.positions.map(row=>row.quantity),[{n:'4',d:'1'}]);
+assert.deepEqual(combined.account.positions.map(row=>row.cost),[{n:'40',d:'1'}]);
+assert.deepEqual(combined.account.positions.map(row=>[row.marketTitle,row.outcome]),[['Archived market','Yes']]);
+assert.equal(combined.schemaVersion,'paper-closed-pair-activity-v2');
 const other=await call(ownerB,b);
 assert.deepEqual(other.recentConfirmed,[]);
 assert.deepEqual(other.account.available,{n:'100',d:'1'});

@@ -45,9 +45,10 @@ const dedicatedPool={async connect(){
     const [ownerId,sessionId]=values;
     const owner=ownIds.indexOf(ownerId);
     const reply=sessions[owner]!==sessionId ? {http:404,reason:'RESOURCE_NOT_FOUND'} : {
-      http:200, schemaVersion:'paper-closed-pair-activity-v1',
+      http:200, schemaVersion:'paper-closed-pair-activity-v2',
       account:{snapshotId:fixedUuid,snapshotVersion:'3',cash:{n:'180',d:'1'},available:{n:'180',d:'1'},reserved:{n:'0',d:'1'},
-        positions:[{conditionId:'0x'+'0'.repeat(64),tokenId:'42',quantity:{n:'2',d:'1'}}]},
+        cashExpenses:{n:'1',d:'1'},positions:[{conditionId:'0x'+'0'.repeat(64),tokenId:'42',
+          quantity:{n:'2',d:'1'},cost:{n:'4',d:'1'},reserved:{n:'0',d:'1'},marketTitle:'Market',outcome:'Yes'}]},
       sessionId:wrongRecord?sessions[1-owner]:sessionId,
       recentConfirmed:[{kind:'virtual_purchase',venue:'polymarket',executionId:fixedUuid,
         settledAt:'2026-12-08T14:00:00.000Z',snapshotId:fixedUuid,snapshotVersion:'3',
@@ -88,6 +89,7 @@ for (const index of [0,1]) {
   assert.equal(own.body.sessionId,sessions[index]);
   assert.equal(own.body.recentConfirmed.length,1);
   assert.deepEqual(own.body.account.cash,{n:'180',d:'1'});
+  assert.deepEqual(own.body.account.cashExpenses,{n:'1',d:'1'});
   assert.deepEqual(own.body.account.positions.map(row=>row.tokenId),['42']);
   assert.equal((await fetchActivity(sessions[1-index],logins[index])).status,404);
 }

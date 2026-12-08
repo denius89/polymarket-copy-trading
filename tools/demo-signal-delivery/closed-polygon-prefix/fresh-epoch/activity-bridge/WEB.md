@@ -1,6 +1,36 @@
 # Closed preview Activity
 
-## Retained React source
+## Standard screens on a separate closed origin
+
+Stage a fresh copy of the retained closed React source and its matching UI
+package. Run `sh stage-standard-web.sh "$WEB_STAGE"` and build with the
+closed profile flags, `VITE_PUBLIC_BASE=/app/`, and
+`VITE_SHADOW_CLOSED_PAIR_ACTIVITY=1`. Serve that bundle from the existing
+closed gateway configuration in a separate process. Keep the primary
+deployment and its assets outside this stage.
+
+The two pinned sessions use their verified current login. Home and Positions
+reuse the ordinary financial components with a versioned snapshot of cash,
+fees, positions, cost, and reserves. Known market labels come from a
+confirmed Activity record for the same condition and token. Sale estimates
+require an independent fresh quote and are optional. A different login,
+session, or failed lookup clears the financial panel.
+
+Activity first requests the last 50 rows and exposes the earlier archive via
+the numeric cursor. A closed reader that only supports numeric cursors can
+return an input error, after which the same browser session uses a numeric
+tail read. Archive sequence and the existing numbered pages, filters, and
+confirmed purchase deduplication are preserved.
+
+Use the signed sidecar and the v2 projection together. For a sealed instance
+that already has the v1 bridge, `build-account-upgrade.py` generates a
+function-only migration. Run it with the dedicated system ID and
+`apply=false` before applying. It requires the exact installed definition,
+closed temporary roles and unchanged reader privileges. Apply only after
+the paired financial window has sealed its cursor. Keep the source-owned
+authentication and the staff access boundary separate.
+
+## Earlier Activity-only React overlay
 
 `web-activity.patch` applies to the retained
 `local-data/closed-financial-browser-20261123-private/web` source. Place
@@ -19,9 +49,9 @@ synthetic observations or pagination cursors.
 A read-only check on Oracle found that the retained
 `index-LlPucYgZ.js` and `index-DCM9ALoG.css` artifacts exist in the active
 gateway and match the retained build by SHA-256. The active HTML references
-`index-d93436a0.js` instead of that retained JavaScript. Keep the active
-bundle until its exact source or overlays are available. The retained patch
-builds locally, but does not establish parity with the active JS.
+`index-d93436a0.js` instead of that retained JavaScript. The earlier overlay
+does not supply the balance, positions, or tail pagination of the standard
+screens stage.
 
 ## Standalone page for the active closed bundle
 
