@@ -130,3 +130,39 @@ this signal. The financial account versions stayed at 29 and 19. The
 isolated cursors remained at 98706091 and 98477742. The temporary collectors
 were stopped and no temporary database login remained enabled. The
 cross-account conflict inside PostgreSQL still blocks paired acceptance.
+
+## PostgreSQL account partitions on closed Oracle
+
+`partition-account-storage.sql` moves quote, purchase, posting, snapshot and
+delivery rows into account-specific LIST partitions on the closed two-demo
+database. It runs in a single transaction with `apply=false` as a rollback
+preflight. Keep an owner-only backup before committing. The migration
+validates equality of all moved rows, reconstructs the original key timing
+and row guards, and revalidates both accounts against the prior financial
+digest. Global immutable IDs remain unique via registry constraints in the
+same transaction as the account write. The quote-to-admission foreign key
+also verifies the account. Logical foreign keys receive new names.
+
+On December 8 the closed database had 23 partitioned tables and 46
+account-specific leaves. None of the leaves had non-owner grants, and all
+copied row triggers and rebuilt foreign keys passed the catalog check.
+The query planner pruned the other account's partition for quote admissions
+and financial intents. A pre-migration archive stayed on the closed host
+and was read through PostgreSQL's restore utility without restoring it.
+
+For fresh ExchangeV3 signal 56746, both workers got the same book 7.69 s
+after the Polygon event and started with 0 ms of writer wait. Exactly one
+quote was persisted in each account's physical partition. PostgreSQL did
+not report a serialization conflict for either worker on this signal.
+Both accounting statements timed out within the 2 s book window. One
+expired in the command-history digest inside the purchase flush. The other
+expired while building the settlement snapshot. Neither reached the final
+book check or a purchase commit.
+
+The user-facing Activity read confirmed zero new purchases for the signal.
+The accounts kept 14 and 7 open positions, zero new debits and available
+balances of 100.050344 and 140.000187 virtual USD. The saved live and archive
+cursors were 98706885 and 98480014. The temporary workers were stopped and
+all temporary database logins were disabled. Paired purchase acceptance
+remains open. Measure and shorten the per-account accounting and flush
+work inside the original book deadline.
