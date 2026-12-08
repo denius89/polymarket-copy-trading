@@ -104,3 +104,29 @@ appear in Activity. The live and archive checkpoints were retained at
 98705511 and 98474430. The trial and ingress services were stopped and no
 temporary database login remained enabled. Paired acceptance remains open.
 The remaining bottleneck is the serial writer after receiving the shared book.
+
+## Parallel account writers on closed Oracle
+
+Apply `stage-parallel-post-book.py` to the pinned serialized quote adapter
+to remove its pair-wide post-book lock. Each worker retains the pre-book
+account lock through commit, the original SERIALIZABLE PostgreSQL
+transactions, the verified issuer rollback policy, and the final check of
+the same book. The two-second book and 30-second signal limits remain in
+effect.
+
+On December 8 the first eligible ExchangeV3 signal, 56643, delivered one
+book to both sessions 7,860 ms after the Polygon event. Both writers started
+with a measured wait of 0 ms and 1,993 ms remaining. PostgreSQL reported
+serialization conflicts during insertion of a reserve admission for the
+second account and insertion of a financial intent for the first. The second
+account retried its issuer and timed out during apply within the original
+deadline. Both persisted quotes refer to the same snapshot. Neither
+committed a purchase.
+
+The ordinary Activity read returned both accounts at their prior balances of
+100.050344 and 140.000187 virtual USD and with 14 and 7 open positions.
+There were zero new Activity purchases, matching positions or debits for
+this signal. The financial account versions stayed at 29 and 19. The
+isolated cursors remained at 98706091 and 98477742. The temporary collectors
+were stopped and no temporary database login remained enabled. The
+cross-account conflict inside PostgreSQL still blocks paired acceptance.
