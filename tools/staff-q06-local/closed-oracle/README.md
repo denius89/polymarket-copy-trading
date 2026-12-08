@@ -1,12 +1,17 @@
 # Q06 on a closed Oracle recovery copy
 
-Use the staff runtime and SQL kit from the same Git candidate. Apply
-`q06-unix-socket.patch` to the staged staff API source and
-`q06-existing-snapshot-compat.patch` to the copied SQL kit. The second overlay
-expects the source's standard `polygon.pilot_staff_snapshot(uuid)` and keeps
-its validation. This combination is for an exact, disposable two-session
-restore with the existing financial projection and no `pilot_staff` schema.
-The default staff runtime and production migration path are separate.
+Assemble a new package from the candidate Git commit.
+
+```sh
+python3 tools/staff-q06-release/assemble.py HEAD /tmp/staff-q06-closed-oracle --closed-oracle-recovery
+```
+
+The assembly applies the two recovery overlays and records the result in
+`release-lock.json`. The snapshot adapter expects the source's standard
+`polygon.pilot_staff_snapshot(uuid)` and keeps its validation. This profile
+is for an exact, disposable two-session restore with the existing financial
+projection and no `pilot_staff` schema. The optional profile leaves the
+default package unchanged.
 
 Restore the two sessions inside Oracle from the same verified read-only
 snapshot. Keep the restored PostgreSQL container on Docker network
