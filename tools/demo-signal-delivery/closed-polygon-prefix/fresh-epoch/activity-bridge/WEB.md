@@ -30,6 +30,25 @@ closed temporary roles and unchanged reader privileges. Apply only after
 the paired financial window has sealed its cursor. Keep the source-owned
 authentication and the staff access boundary separate.
 
+## Certified archive for the two pinned sessions
+
+After upgrading the reader and before opening the temporary browser preview,
+run `archive-read.sql` on the same sealed dedicated database. Use the exact
+`dedicated_system_id`, first with `apply=false` and then with `apply=true`.
+The install grants the existing peer-only role one additional read function.
+It revalidates both histories under the pinned replay rules after DDL, before
+the transaction commits. It requires the pair to have valid certificates
+before the migration starts and all reader or writer roles to be closed.
+
+The preview routes the two exact Activity paths to the same signed sidecar as
+the confirmed purchases. The sidecar verifies source Auth and the dedicated
+database authorizes the owner and session pair. A single serializable,
+read-only snapshot checks the current certified archive revision and reads
+the bounded page, without replaying the full history or increasing the API
+deadline. If the certificate is unavailable or changes incompatibly, the
+request fails closed. The stock screen retains its ordinary API contract,
+numeric cursors and execution ID deduplication.
+
 ## Earlier Activity-only React overlay
 
 `web-activity.patch` applies to the retained

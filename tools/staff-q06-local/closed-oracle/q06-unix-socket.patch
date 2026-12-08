@@ -1,0 +1,53 @@
+--- a/apps/api/src/pilot/runtime.ts
++++ b/apps/api/src/pilot/runtime.ts
+@@ -1,4 +1,4 @@
+-import {open,stat} from 'node:fs/promises';
++import {lstat,open,stat} from 'node:fs/promises';
+ import {constants} from 'node:fs';
+ import {dirname,isAbsolute} from 'node:path';
+ import {pathToFileURL} from 'node:url';
+@@ -39,16 +39,25 @@
+   let cfg:Record<string,unknown>;
+   try{cfg=exactObject(parseCommandJson(rawConfig),['version','enabled','role','runId','deploymentDigest','cutoffAt','bindHost','port','dbTransport','database','ingressKeyFile','keys']);}
+   finally{rawConfig.fill(0);}
++  const unixTrial=cfg.dbTransport==='closed-q06-unix-scram-v1';
+   if(cfg.version!=='pilot-staff-runtime-v1'||cfg.enabled!==true||!['auth','reader'].includes(cfg.role as string)||!uuid(cfg.runId)
+     ||typeof cfg.deploymentDigest!=='string'||!/^[a-f0-9]{64}$/.test(cfg.deploymentDigest)||!timestamp(cfg.cutoffAt)
+-    ||!['127.0.0.1','0.0.0.0'].includes(cfg.bindHost as string)||!port(cfg.port)||cfg.dbTransport!=='isolated-private-network')return unavailable();
++    ||!['127.0.0.1','0.0.0.0'].includes(cfg.bindHost as string)||!port(cfg.port)
++    ||(!unixTrial&&cfg.dbTransport!=='isolated-private-network'))return unavailable();
+   const timeLeft=Date.parse(cfg.cutoffAt as string)-Date.now();
+   if(timeLeft<=0||timeLeft>48*60*60*1000)return unavailable();
+   const monotonicCutoff=performance.now()+timeLeft;
+   const db=exactObject(cfg.database,['host','port','name','user','passwordFile']);
+-  if(!privateHost(db.host)||!port(db.port)||typeof db.name!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(db.name)
++  if((!unixTrial&&!privateHost(db.host))||!port(db.port)||typeof db.name!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(db.name)
+     ||typeof db.user!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(db.user))return unavailable();
+   const role=cfg.role as 'auth'|'reader';
++  if(unixTrial){
++    if(db.host!=='/run/q06-db'||db.port!==5432||db.name!=='shadow_v00'||db.user!=='pilot_http_'+role
++      ||cfg.bindHost!=='0.0.0.0'||cfg.port!==(role==='auth'?18171:18172))return unavailable();
++    const directory=await lstat(db.host),socket=await lstat(db.host+'/.s.PGSQL.5432');
++    if(!directory.isDirectory()||directory.uid!==999||directory.gid!==43540||(directory.mode&0o007)!==0
++      ||!socket.isSocket()||socket.uid!==999)return unavailable();
++  }
+   const keyPaths=exactObject(cfg.keys,role==='auth'?['permit','context','login','cipher','cipherKeyId']:['login','logout']);
+   if(role==='auth'&&!uuid(keyPaths.cipherKeyId))return unavailable();
+   const loaded:Buffer[]=[],keyMaterial:Buffer[]=[];
+@@ -79,11 +88,14 @@
+       pg_has_role(current_user,'pilot_staff_auth','MEMBER') AS auth,
+       pg_has_role(current_user,'pilot_staff_reader','MEMBER') AS reader,
+       pg_has_role(current_user,'pilot_staff_operator','MEMBER') AS operator,
+-      pg_has_role(current_user,'pilot_staff_owner','MEMBER') AS owner
++      pg_has_role(current_user,'pilot_staff_owner','MEMBER') AS owner,
++      (inet_server_addr() IS NULL AND inet_client_addr() IS NULL AND current_setting('listen_addresses')=''
++       AND current_setting('cluster_name')='cct_q06_closed_pair') AS closed_unix
+       FROM pg_roles r WHERE r.rolname=current_user`);
+     const account=acl.rows[0];
+     if(acl.rows.length!==1||account.name!==db.user||account.rolsuper||account.rolbypassrls||account.rolcreaterole||account.rolcreatedb
+-      ||account.rolreplication||account.operator||account.owner||account[role]!==true||account[role==='auth'?'reader':'auth']!==false)return unavailable();
++      ||account.rolreplication||account.operator||account.owner||account[role]!==true||account[role==='auth'?'reader':'auth']!==false
++      ||(unixTrial&&account.closed_unix!==true))return unavailable();
+     if(!enabled())return unavailable();
+     let service;
+     if(role==='auth'){
