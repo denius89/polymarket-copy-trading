@@ -72,3 +72,35 @@ positions. The confirmed and archive SQL cursors remained at 98704141 and
 browser tunnel were closed. Paired settlement within two seconds is still
 open. A serialized writer needs a shorter financial path before both accounts
 can reliably commit on a single snapshot.
+
+## Pre-book history and version check
+
+Install the four scoped SQL patches in order: `receipt-history-tail.sql`,
+`receipt-command-prefix.sql`, `receipt-reserve-snapshot.sql`, then
+`receipt-reserve-day.sql`. Check each with `apply=false` on the closed
+database before applying. This package depends on the pinned dedicated
+writer, original compose definitions and scoped certificates.
+
+Before requesting the book, the claim certifies the original financial and
+command history, current account version and snapshot, and current quota-day
+reserve calculation. The writer checks those prior records again by digest and
+runs the existing validations on the two new commands, their receipts and new
+financial records. A changed history or account version invalidates the
+attempt. A quota-day change falls back to the original calculation. The
+original book check, 2 s book deadline and 30 s signal deadline remain in force.
+
+| Signal | Shared book after block | Observed outcome |
+| --- | ---: | --- |
+| 55381 | About 6.5 s | Both prepared history. A newer book update blocked one writer and original command validation timed out in the other. |
+| 55749 | 7.97 s | A newer book update blocked the first final check. The second exhausted its remaining write time. |
+| 55928 | 8.53 s | The first final check refused the changed book. The second timed out in reserve state calculation. |
+| 56086 | 6.16 s | The first reached the final check in 1.06 s, after a book update. The second reached its write deadline. |
+| 56457 | 6.70 s | Both received one snapshot. The first reached the final check in 1.17 s, after a newer delta. The second waited 1.22 s for the writer and rolled back within the remaining 0.77 s. |
+
+The last signal produced zero financial intents, executions or cash postings.
+The accounts stayed at versions 29 and 19 with 100.050344 and 140.000187
+virtual USD and 14 and 7 open positions, respectively. No new purchase could
+appear in Activity. The live and archive checkpoints were retained at
+98705511 and 98474430. The trial and ingress services were stopped and no
+temporary database login remained enabled. Paired acceptance remains open.
+The remaining bottleneck is the serial writer after receiving the shared book.
