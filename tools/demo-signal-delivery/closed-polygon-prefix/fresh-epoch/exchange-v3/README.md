@@ -245,3 +245,20 @@ journal claim and refuses a replacement across a disconnect, continuity
 change or successful first open. Each participant can open a book fence
 only once per signal. The Unix-socket fixture verifies the shared
 replacement, the duplicate-open refusal and denial after disconnect.
+
+### Persisting the overnight backlog
+
+The closed-only `publish-expired-epoch.sql` and
+`publish-expired-epoch.py` persist mature blocks while the Polygon reader
+is catching up. The SQL rejects a whole range if any header could still
+produce a fresh signal. It requires the existing publisher identity, no
+financial login, and locks the live window and pin against opening during a
+write. It uses the original parent, event and per-demo deduplication
+checks. The operator reads the original spool and disables the temporary
+publisher before the live proof starts.
+
+On December 9 the already available backlog moved from 98708361 to
+98717977 in the first two reports about 10 seconds apart. A negative
+probe under the real publisher identity rejected a fresh header in a
+transaction that was rolled back. No live window was open during this
+catch-up.
