@@ -82,3 +82,42 @@ test('financial reads preserve the owned empty session and reject a foreign fina
   assert.equal(wrong.calls.at(-1).text,'ROLLBACK');
   assert.ok(!wrong.calls.some(c=>c.text.includes('polygon.q04_session')));
 });
+
+test('owned funded projections return a position and the exact virtual debit on both venues',async()=>{
+  const base=session();
+  base.session.summary.dataOrigin='public_api';
+  base.session.financialSnapshot.dataOrigin='public_api';
+  const sid=base.session.summary.sessionId;
+  const snapshotId=id(32);
+  const position={
+    conditionId:'0x'+'1'.repeat(64),tokenId:'2',
+    quantity:{n:'24',d:'1'},cost:{n:'39',d:'2'},reserved:{n:'0',d:'1'},
+  };
+  const pol={http:200,schemaVersion:'live-buy-session-v1',sessionId:sid,sessionVersion:'2',snapshotId,
+    snapshotVersion:'2',ledgerSequence:'2',asOf:at,ianaTimezone:'Europe/Warsaw',valuation:{status:'unavailable'},
+    financial:{schemaVersion:'paper-buy-core-state-v1',sessionId:sid,snapshotId,version:'2',
+      cash:{n:'80',d:'1'},freeCash:{n:'80',d:'1'},reservedCash:{n:'0',d:'1'},cashExpenses:{n:'1',d:'2'},positions:[position],daily:[]},
+    context:{summary:{...base.session.summary,sessionVersion:'2',snapshotVersion:'2',controlState:'paper_copying',
+      contentState:'HAS_ACTIVITY',coverageState:'trade_data_unvalued'},settings:base.session.settings},
+    positionLabels:[{conditionId:position.conditionId,tokenId:'2',marketTitle:'Market',outcome:'Yes'}],
+    dailyContext:{day:'2026-11-04',timezone:'Europe/Warsaw',used:{n:'20',d:'1'},reserved:{n:'0',d:'1'},limit:{n:'20',d:'1'},nextResetAt:'2026-11-04T23:00:00.000Z',asOf:at}};
+  const pm=setup({buy_session_read_v1:pol},true,true);
+  const pmReply=await pm.service.execute(proof,{kind:'session',sessionId:sid});
+  assert.equal(pmReply.status,200);
+  assert.deepEqual(pmReply.body.session.financial.freeCash,{n:'80',d:'1'});
+  assert.equal(pmReply.body.session.financial.positions[0].marketTitle,'Market');
+  assert.ok(!pm.calls.some(call=>call.text.includes('limitless_buy_read')));
+
+  const metadata={marketId:position.conditionId,outcomeId:'2',marketTitle:'Market',outcomeTitle:'Yes'};
+  const ll={http:200,schemaVersion:'limitless-buy-snapshot-v1',sessionId:sid,revision:'2',
+    balance:{openingMicros:'100000000',reservedMicros:'0',availableMicros:'80000000',debitedMicros:'20000000'},
+    positions:[{...metadata,pendingQuantityMicros:'0',confirmedQuantityMicros:'24000000',confirmedCostMicros:'19500000',confirmedFeeMicros:'500000'}],
+    activity:[{...metadata,id:'buy:'+'a'.repeat(64),side:'BUY',state:'confirmed',quantityMicros:'24000000',
+      grossMicros:'19500000',feeMicros:'500000',debitMicros:'20000000',at,transactionHash:'0x'+'b'.repeat(64)}]};
+  const limit=setup({buy_session_read_v1:{http:200,schemaVersion:'live-buy-session-v1',sessionId:sid,buyState:null},
+    q04_session:base,limitless_buy_read_v1:ll},true,true);
+  const llReply=await limit.service.execute(proof,{kind:'session',sessionId:sid});
+  assert.equal(llReply.status,200);
+  assert.deepEqual(llReply.body.limitlessBuy,ll);
+  assert.equal(limit.calls.at(-1).text,'COMMIT');
+});
