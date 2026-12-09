@@ -283,3 +283,13 @@ book clocks. The archived path keeps its original checks. A rollback
 preview and installation revalidated both existing accounts on the
 dedicated database. The live speed-up and paired purchase remain to be
 measured on a fresh signal.
+
+Two post-change live windows on December 9 recorded 19 and 21 finalized
+BUY signals. In each window, 11 signals came from ExchangeV3 and all 11
+carried zero source fee. Neither window contained a matching paid taker
+BUY. The windows ended without a pin or financial admission. All jobs
+from the two windows remained in the journal. Both cash balances and
+position counts matched the previous checkpoint. The source and archive
+publication cursors were preserved at 98736163 and 98493726. No temporary
+financial login remained active. The live paired purchase and the
+ten-signal acceptance series remain open.
