@@ -1,3 +1,7 @@
+import {decodeBuySession} from './buySession';
+import type {BuySession} from './buySession';
+import {decodeLimitlessBuySnapshot} from './limitlessBuy';
+import type {LimitlessBuySnapshot} from './limitlessBuy';
 export type Locale = 'ru' | 'en';
 export type VenueCode = 'polymarket' | 'limitless';
 export type NextAction = 'authenticate'|'complete_totp'|'enroll_totp'|'select_trader'|'continue_setup'|'review_setup'|'view_session'|'resolve_command'|'retry_later'|null;
@@ -100,11 +104,15 @@ export async function launchSession(review:Review,commandId:string):Promise<Comm
 export async function resolveCommand(ref:CommandRef):Promise<{status:'committed'|'rejected'|'pending';receipt:CommandReceipt|null}> { const params=new URLSearchParams({requestSchemaVersion:'v1',commandType:ref.commandType,actorRealm:ref.actorRealm,actorId:ref.actorId});const r=await api<{status:'committed'|'rejected'|'pending';receipt:CommandReceipt|null}>(`/api/commands/${ref.clientCommandId}?${params}`);return r.data; }
 export interface MoneyValue { n:string; d:string }
 export interface CurrentSession {
-  summary:{mode:'paper';dataOrigin:'synthetic'|'public_api';traderDisplayName:string;venueId:string;controlState:string;contentState:string;asOf:string};
+  summary:{sessionId:string;mode:'paper';dataOrigin:'synthetic'|'public_api';traderDisplayName:string;venueId:string;controlState:string;contentState:string;asOf:string};
   settings:{sizingMode:'fixed'|'percent';budget:MoneyValue;fixedAmount:MoneyValue|null;copyPercent:string|null;marketLimitPercent:string;dailyBuyLimitPercent:string};
   financialSnapshot:{dataOrigin:'synthetic'|'public_api';controlState:string;free:MoneyValue;equity:MoneyValue;reserved:MoneyValue;positionValue:MoneyValue;tradingResult:MoneyValue;positionCount:string;orderCount:string;contentState:string;coverageState:string};
 }
-export interface CurrentSessionResponse { session:CurrentSession|null }
+export interface CurrentSessionResponse {
+  session:CurrentSession|null;
+  buySession?:BuySession;
+  limitlessBuy?:LimitlessBuySnapshot|null;
+}
 const record=(value:unknown):value is Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value);
 const moneyValue=(value:unknown):value is MoneyValue=>record(value)&&typeof value.n==='string'&&/^\d+$/.test(value.n)&&typeof value.d==='string'&&/^[1-9]\d*$/.test(value.d);
 export async function currentSession(signal?:AbortSignal):Promise<CurrentSessionResponse> {
@@ -113,9 +121,14 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
   if(!record(body)||!('session' in body))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
   if(body.session===null)return {session:null};
   if(!record(body.session))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+  if(['live-buy-session-v1','live-buy-session-v2','live-buy-session-v3'].includes(String(body.session.schemaVersion))){
+    const buySession=decodeBuySession(body.session);
+    if(!buySession||Object.hasOwn(body,'limitlessBuy'))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+    return {session:null,buySession};
+  }
   const {summary,settings,financialSnapshot}=body.session;
   if(!record(summary)||!record(settings)||!record(financialSnapshot)||
-    summary.mode!=='paper'||!['synthetic','public_api'].includes(String(summary.dataOrigin))||typeof summary.traderDisplayName!=='string'||typeof summary.venueId!=='string'||
+    summary.mode!=='paper'||typeof summary.sessionId!=='string'||!['synthetic','public_api'].includes(String(summary.dataOrigin))||typeof summary.traderDisplayName!=='string'||typeof summary.venueId!=='string'||
     typeof summary.controlState!=='string'||typeof summary.contentState!=='string'||typeof summary.asOf!=='string'||Number.isNaN(Date.parse(summary.asOf))||
     !['fixed','percent'].includes(String(settings.sizingMode))||!moneyValue(settings.budget)||
     (settings.fixedAmount!==null&&!moneyValue(settings.fixedAmount))||
@@ -130,6 +143,14 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
     summary.controlState!==financialSnapshot.controlState||
     (summary.contentState==='EMPTY'&&(summary.controlState!=='copying_not_connected'||financialSnapshot.positionCount!=='0'||financialSnapshot.orderCount!=='0'))
   )throw new ApiError(502,'INVALID_SESSION_RESPONSE');
-  return body as unknown as CurrentSessionResponse;
+  const session=body.session as unknown as CurrentSession;
+  if(!Object.hasOwn(body,'limitlessBuy'))return {session};
+  if(session.summary.dataOrigin!=='public_api')throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+  if(body.limitlessBuy===null)return {session,limitlessBuy:null};
+  const snapshot=decodeLimitlessBuySnapshot(body.limitlessBuy,session.summary.sessionId);
+  const budget=session.settings.budget;
+  if(!snapshot||BigInt(snapshot.balance.openingMicros)*BigInt(budget.d)!==BigInt(budget.n)*1_000_000n)
+    throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+  return {session,limitlessBuy:snapshot};
 }
 export async function readDraft(draftId:string):Promise<{draft:{draftId:string;draftVersion:string;proposedTimezone:string|null}}>{const r=await api<{draft:{draftId:string;draftVersion:string;proposedTimezone:string|null}}>(`/api/demo/drafts/${draftId}${q}`);return r.data;}

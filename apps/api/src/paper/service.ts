@@ -7,6 +7,9 @@ import { calculateEvaluationDeadline } from '../time/evaluation-deadline.ts';
 import type { CalendarProfile } from '../time/evaluation-deadline.ts';
 import { discoverTraderAddress } from '../catalog/address-discovery.ts';
 import { CatalogError } from '../catalog/contracts.ts';
+import {decodeActivityBuy} from '../activity-live/reader.ts';
+import type {ActivityRequest} from '../activity-live/reader.ts';
+import { readCurrentFinancial } from '../live-buy/reader.ts';
 import { decodeSnapshot } from '../catalog/snapshot.ts';
 import { c04Request, c05Request, c06Request } from './requests.ts';
 import { decodeCommand, decodeDraft, decodeReview, decodeSession, timestamp } from './responses.ts';
@@ -24,6 +27,7 @@ export type PaperOperation =
   | {kind:'save'; draftId:string|null; body:unknown}
   | {kind:'validate'; body:unknown}
   | {kind:'start'; body:unknown}
+  | {kind:'activity-live';request:ActivityRequest}
   | {kind:'draft'; draftId:string}
   | {kind:'session'; sessionId:string|null}
   | {kind:'command'; actorId:string; actorRealm:'user'; commandType:'C04'|'C06'; clientCommandId:string};
@@ -46,8 +50,10 @@ export class PaperService {
   private readonly cursor: Awaited<ReturnType<typeof createCursorCodec>>;
   private readonly calendar: CalendarProfile;
   private readonly startEnabled: boolean;
-  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean}) {
+  private readonly financialReadEnabled: boolean;
+  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean; financialReadEnabled?:boolean}) {
     this.pool=config.pool;this.cursor=config.cursor;this.calendar=config.calendar;this.startEnabled=config.startEnabled;
+    this.financialReadEnabled=config.financialReadEnabled===true;
   }
   async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
     let reference:Record<string,unknown>|undefined;
@@ -88,7 +94,18 @@ export class PaperService {
           return {status:200,body:{trader,...navigation()}};
         }
         if(operation.kind==='draft')return {status:200,body:{...decodeDraft(await tx.call('q03_draft',{auth,draft_id:operation.draftId}),operation.draftId),...navigation()}};
-        if(operation.kind==='session')return {status:200,body:{...decodeSession(await tx.call('q04_session',{auth,session_id:operation.sessionId}),operation.sessionId),...navigation()}};
+        if(operation.kind==='activity-live'){
+          if(!this.financialReadEnabled)throw new InputError(404,'RESOURCE_NOT_FOUND');
+          const r=operation.request;
+          const activity=await tx.call('buy_activity_read_v1',{auth,session_id:r.sessionId,after_sequence:r.afterSequence,limit:r.limit});
+          return {status:200,body:decodeActivityBuy(activity,r)};
+        }
+        if(operation.kind==='session') {
+          const result=this.financialReadEnabled
+            ? await readCurrentFinancial(tx,auth,operation.sessionId)
+            : decodeSession(await tx.call('q04_session',{auth,session_id:operation.sessionId}),operation.sessionId);
+          return {status:200,body:{...result,...navigation()}};
+        }
         const current=identity(await tx.call('current_identity',{auth}));
         if(operation.kind==='command'){
           const result=decodeCommand(await tx.call('q05_command',{auth,command_type:operation.commandType,client_command_id:operation.clientCommandId,

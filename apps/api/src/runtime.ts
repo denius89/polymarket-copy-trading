@@ -64,7 +64,8 @@ export async function startPaperRuntime(configPath:string) {
   const pool=new pg.Pool({connectionString:c.databaseUrl,max:4,connectionTimeoutMillis:5000,idleTimeoutMillis:10000,application_name:'shadow-polygon-paper-api'});
   // A broken idle connection is discarded by pg. Never print driver messages containing connection data.
   pool.on('error',()=>{});
-  const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled});
+  const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled,
+    financialReadEnabled:process.env.POLYGON_FINANCIAL_READ_ENABLED==='1'});
   const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress});
   const server=createServer((req,res)=>{
     void handler(req,res).catch(()=>{if(!res.destroyed)res.destroy();});

@@ -1,5 +1,8 @@
+import {LimitlessActivity, portfolioFrom, PortfolioBalance, PortfolioPositions} from './DemoPortfolio';
 import {TraderAddressSearch} from './TraderAddressSearch';
 import {OwnTestCode} from './OwnTestCode';
+import {ClosedArchiveActivity} from './ClosedArchiveActivity';
+import {isClosedActivitySession} from './closedActivityArchive';
 import React, {createContext, useContext, useEffect, useState} from 'react';
 import {Link, NavLink, Route, Routes, useLocation, useNavigate, useParams} from 'react-router-dom';
 import {Activity, ArrowLeft, ArrowRight, Bell, Button, Card, CircleHelp, Field, House, Layers3, Notice, Segmented, UserRound, UsersRound} from '@cct/ui';
@@ -103,10 +106,12 @@ function Home(){
   const {loading,error,data,reload}=useCurrentSessionRead();
   const session=data?.session;
   const snapshot=session?.financialSnapshot;
+  const portfolio=portfolioFrom(data);
   return <Frame title={t.home} subtitle={t.demo} className="web-home-page">
     <SessionReadState loading={loading} error={error} onRetry={reload}>
-      {!session&&<div className="web-stack"><Notice>{locale==='ru'?'У вас ещё нет демо-сессии. Выберите трейдера и проверьте настройки.':'You do not have a demo session yet. Choose a trader and review your setup.'}</Notice><Button className="web-inline-action" onClick={()=>nav('/traders')}>{t.explore}</Button></div>}
-      {session&&snapshot&&(
+      {portfolio&&<div className="web-stack"><PortfolioBalance portfolio={portfolio} locale={locale}/><Link className="ui-btn ui-btn-secondary web-inline-action" to="/positions">{t.positions}</Link></div>}
+      {!session&&!portfolio&&<div className="web-stack"><Notice>{locale==='ru'?'У вас ещё нет демо-сессии. Выберите трейдера и проверьте настройки.':'You do not have a demo session yet. Choose a trader and review your setup.'}</Notice><Button className="web-inline-action" onClick={()=>nav('/traders')}>{t.explore}</Button></div>}
+      {!portfolio&&session&&snapshot&&(
         session.summary.contentState!=='EMPTY'||snapshot.contentState!=='EMPTY'?<Notice tone="warning">{locale==='ru'?'Сводка сессии изменилась. Подробные данные ещё не подключены к этому интерфейсу.':'The session summary has changed. Detailed data is not connected to this interface yet.'}</Notice>:
         <div className="web-home-grid">
           <Card className="web-home-trader"><strong>{session.summary.traderDisplayName}</strong></Card>
@@ -134,10 +139,22 @@ function SessionListPage({kind}:{kind:'positions'|'activity'}) {
   const {loading,error,data,reload}=useCurrentSessionRead();
   const session=data?.session;
   const isPositions=kind==='positions';
+  const portfolio=isPositions?portfolioFrom(data):null;
+  const limitlessActivity=isPositions?null:data?.limitlessBuy;
+  const archiveId=data?.buySession?.sessionId??data?.session?.summary.sessionId;
+  const closedArchive=!isPositions&&import.meta.env.VITE_SHADOW_CLOSED_ACTIVITY_LATEST==='1'
+    &&archiveId!==undefined&&isClosedActivitySession(archiveId);
+  const archiveTrader=data?.buySession?.context.summary.traderDisplayName??session?.summary.traderDisplayName??'';
   return <Frame title={t[kind]} className="web-list-page" subtitle={isPositions?(locale==='ru'?'Позиции выбранной демо-сессии':'Positions in your demo session'):(locale==='ru'?'События выбранной демо-сессии':'Events in your demo session')}>
     <SessionReadState loading={loading} error={error} onRetry={reload}>
-      {!session&&<div className="web-stack"><Notice>{locale==='ru'?'Сначала создайте демо-сессию.':'Start a demo session first.'}</Notice><Link className="ui-btn ui-btn-primary web-inline-action" to="/traders">{t.explore}</Link></div>}
-      {session&&<div className="web-list-grid">
+      {portfolio&&<PortfolioPositions portfolio={portfolio} locale={locale}/>}
+      {closedArchive&&<Card className="web-list-card">
+        <ClosedArchiveActivity key={archiveId+':'+getSelectedLoginId()} sessionId={archiveId} trader={archiveTrader} locale={locale}/>
+      </Card>}
+      {limitlessActivity&&<LimitlessActivity snapshot={limitlessActivity} trader={archiveTrader} locale={locale}/>}
+      {!closedArchive&&!isPositions&&data?.buySession&&<Notice>{locale==='ru'?'История этой сессии пока недоступна.':'Activity for this session is unavailable.'}</Notice>}
+      {!closedArchive&&!limitlessActivity&&!archiveId&&!portfolio&&<div className="web-stack"><Notice>{locale==='ru'?'Сначала создайте демо-сессию.':'Start a demo session first.'}</Notice><Link className="ui-btn ui-btn-primary web-inline-action" to="/traders">{t.explore}</Link></div>}
+      {!closedArchive&&!limitlessActivity&&!portfolio&&session&&<div className="web-list-grid">
         <Card className="web-list-card">
           <div className="web-list-heading"><h2>{isPositions?(locale==='ru'?'Открытые позиции':'Open positions'):(locale==='ru'?'Последние события':'Recent activity')}</h2>{isPositions&&session.financialSnapshot.contentState==='EMPTY'&&<span>{locale==='ru'?'0 позиций':'0 positions'}</span>}</div>
           {isPositions&&session.financialSnapshot.contentState==='EMPTY'?<div className="web-empty-list"><strong>{locale==='ru'?'Пока нет позиций':'No positions yet'}</strong><p>{locale==='ru'?'Демо-сессия создана, но копирование пока не подключено. Открытых позиций нет.':'Your demo session is ready, but copying is not connected yet. There are no open positions.'}</p></div>:<div className="web-empty-list"><strong>{locale==='ru'?'Список пока недоступен':'List not available yet'}</strong><p>{isPositions?(locale==='ru'?'Снимок сессии есть, но подробный список позиций ещё не подключён.':'The session snapshot is available, but the detailed position list is not connected yet.'):(locale==='ru'?'История событий ещё не подключена к серверу полигона.':'Activity history is not connected to the polygon server yet.')}</p></div>}

@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { InputError, parseCommandJson, parseQuery, uuid } from './input.ts';
 import { selectedUserProof } from './user-proof.ts';
 import { parseAddressRequest, parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+import {parseActivityQuery} from '../activity-live/reader.ts';
 import { apiError } from '../paper/service.ts';
 import type { PaperService, PaperOperation, ApiReply } from '../paper/service.ts';
 import { c04Request, c05Request, c06Request } from '../paper/requests.ts';
@@ -31,6 +32,8 @@ function route(method:string,path:string,query:string,body:Uint8Array):PaperOper
       if(q.actorRealm!=='user'||!['C04','C06'].includes(q.commandType)||!uuid(q.actorId))throw new InputError();
       return {kind:'command',clientCommandId:pathId(command[1]),commandType:q.commandType as 'C04'|'C06',actorRealm:'user',actorId:q.actorId};
     }
+    const activity=/^\/api\/sessions\/([^/]+)\/activity$/.exec(path);
+    if(activity)return {kind:'activity-live',request:parseActivityQuery(activity[1],query)};
     parseQuery(query,['requestSchemaVersion']);
     if(path==='/__polygon__/identity')return {kind:'identity'}; // Never published by the HTTPS launcher.
     const draft=/^\/api\/demo\/drafts\/([^/]+)$/.exec(path);

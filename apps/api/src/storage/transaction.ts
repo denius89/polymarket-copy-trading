@@ -4,7 +4,7 @@ import type { Pool, PoolClient, QueryConfig, QueryResult } from 'pg';
 import { InputError } from '../http/input.ts';
 
 const functions = ['current_identity', 'catalog_read', 'c04_save', 'c05_validate', 'c06_prepare',
-  'c06_finish', 'q03_draft', 'q04_session', 'q05_command'] as const;
+  'c06_finish', 'q03_draft', 'q04_session', 'buy_session_read_v1', 'buy_activity_read_v1', 'limitless_buy_read_v1', 'limitless_buy_read_v2', 'q05_command'] as const;
 export type PolygonFunction = typeof functions[number];
 export type TransactionMode = 'read' | 'command';
 export type RpcValue = Record<string, unknown> & {http: number};

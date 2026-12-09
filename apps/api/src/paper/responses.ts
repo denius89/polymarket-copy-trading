@@ -169,3 +169,17 @@ export function decodeSession(value: unknown, expectedId: string|null): RecordVa
   for(const key of ['reserved','positionCost','positionValue','tradingResult'])if(snapshot[key].n!=='0'||snapshot[key].d!=='1')bad();
   return {session:s};
 }
+
+export function decodeLiveBuyContext(value:unknown,expectedId:string):RecordValue {
+  const c=record(value,{summary:v=>!!v&&typeof v==='object',settings:v=>!!v&&typeof v==='object'});
+  const s=record(c.summary,{...fields('sessionId venueId catalogSourceId traderId traderRevisionId settingsRevisionId',uuid),mode:one('paper'),traderDisplayName:str,
+    dataOrigin:one('public_api'),lifecycle:one('active'),controlState:one('paper_copying'),contentState:one('HAS_ACTIVITY'),coverageState:one('trade_data_unvalued'),
+    ...fields('sessionVersion snapshotVersion',positiveVersion),...fields('asOf startedAt evaluationDeadlineAt createdAt updatedAt',timestamp),ianaTimezone:str,
+    deadlineCalculationVersion:one('paper-evaluation-deadline-v1'),timezoneDatabaseVersion:str});
+  if(s.sessionId!==expectedId||s.evaluationDeadlineAt<=s.startedAt||s.asOf<s.startedAt)bad();
+  const settings=record(c.settings,{...fields('settingsRevisionId sessionId policyVersionId commandReceiptId',uuid),recordSchemaVersion:one('v1'),sequence:one('1'),previousRevisionId:isNull,
+    sizingMode:one('fixed','percent'),...normalized,calculationVersion:one('paper-settings-calculation-v1'),signalMaxAgeSeconds:one(30),createdAt:timestamp});
+  checkNormalization(settings,settings.sizingMode);
+  if(settings.sessionId!==s.sessionId||settings.settingsRevisionId!==s.settingsRevisionId)bad();
+  return c;
+}
