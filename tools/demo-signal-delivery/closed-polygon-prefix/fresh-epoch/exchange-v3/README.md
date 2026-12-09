@@ -235,3 +235,13 @@ expired signal was reconciled and retained by `retire-series-signal.sql`.
 The two balances and position counts matched the previous checkpoint.
 Continuation uses the same live and archive cursors and a newly witnessed
 Polygon head.
+
+The paired broker may obtain one replacement snapshot if both workers were
+given the initial book and the broker sees a newer delta before either
+worker opens the book fence. Both must request the same replacement and
+recompute their estimates. The original shared wait deadline, the source
+deadline and both 2 s freshness checks still apply. The broker keeps one
+journal claim and refuses a replacement across a disconnect, continuity
+change or successful first open. Each participant can open a book fence
+only once per signal. The Unix-socket fixture verifies the shared
+replacement, the duplicate-open refusal and denial after disconnect.

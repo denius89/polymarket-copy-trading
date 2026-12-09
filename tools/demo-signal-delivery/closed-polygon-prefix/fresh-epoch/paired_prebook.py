@@ -22,6 +22,7 @@ def mark_claim_ready(event, signal_id, source_expiry_ms, lease_deadline_ns):
     if source_expiry_ms != event['signalAtMs'] + 30_000 or lease_deadline_ns <= time.monotonic_ns():
         raise GateSkip('BOOK_WAIT_TIMEOUT')
     _CLAIM.ready = (event['executionId'], signal_id, source_expiry_ms, lease_deadline_ns)
+    _CLAIM.book_ref = None
 
 
 class PairPrebookGate:
@@ -42,8 +43,15 @@ class PairPrebookGate:
             if ready is None or ready[0] != fields['execution']:
                 raise GateSkip('BOOK_BROKER_PROTOCOL')
             fields = dict(fields, signalId=ready[1], signalExpiresAtMs=ready[2])
+            if fields.get('refreshBeforeLease'):
+                fields['refusedBook'] = _CLAIM.book_ref
         with super().exchange(operation, fields, timeout) as reply:
             yield reply
+
+    def wait_candidate(self, window, *, recompute=False):
+        book = super().wait_candidate(window, recompute=recompute)
+        _CLAIM.book_ref = book.evidence_ref
+        return book
 
     def finish(self):
         _CLAIM.ready = None
@@ -89,6 +97,14 @@ class PairPrebookBroker:
                 record.result = Future()
                 record.ready = {}
                 record.common_deadline = None
+                record.refused_book = None
+                record.refresh_stamp = 0
+                record.initial_continuity = None
+                record.refresh_continuity = None
+                record.open_refusals = set()
+                record.opened_participants = set()
+                record.refresh_requests = {}
+                record.replacement = Future()
                 self.signals[execution] = record
             elif record.identity != identity or record.feed is not feed or record.signal_id != signal_id:
                 raise GateSkip('BOOK_IDENTITY_CONFLICT')
@@ -114,6 +130,50 @@ class PairPrebookBroker:
                                       'deadlineNs':str(record.common_deadline)}), flush=True)
             return record
 
+    def _read_replacement(self, record, lower, deadline):
+        try:
+            gate = record.feed.gate
+            with gate.lock:
+                if gate.terminal or (gate.generation, gate.continuity) != record.refresh_continuity:
+                    raise GateSkip('BOOK_WAIT_TIMEOUT')
+            book = self.acquire(record.feed, record.identity[2], deadline)
+            if (not book.eligible or not lower < book.received_ns <= deadline
+                    or book.evidence_ref == record.refused_book):
+                raise GateSkip('BOOK_WAIT_TIMEOUT')
+            with self.changed:
+                record.pinned = book
+                record.served.clear()
+            record.replacement.set_result(book)
+        except Exception as error:
+            record.replacement.set_exception(error if isinstance(error, GateSkip) else GateSkip('BOOK_WAIT_TIMEOUT'))
+
+    def _request_replacement(self, execution, identity, signal_id, participant, start, deadline, refused):
+        with self.changed:
+            record = self.signals.get(execution)
+            if (record is None or record.identity != identity or record.signal_id != signal_id
+                    or record.lease_granted or refused is None or refused != record.refused_book
+                    or participant not in record.open_refusals or participant in record.refresh_requests
+                    or record.ready[participant][0] != start):
+                raise GateSkip('BOOK_WAIT_TIMEOUT')
+            deadline = min(deadline, record.common_deadline)
+            if time.monotonic_ns() >= deadline:
+                raise GateSkip('BOOK_WAIT_TIMEOUT')
+            record.refresh_requests[participant] = deadline
+            if record.refresh_requests.keys() == _ROSTER:
+                record.refreshed = True
+                deadline = min(record.refresh_requests.values())
+                refresh_start = time.monotonic_ns()
+                if refresh_start >= deadline:
+                    record.replacement.set_exception(GateSkip('BOOK_WAIT_TIMEOUT'))
+                else:
+                    try:
+                        Thread(target=self._read_replacement, args=(record, refresh_start, deadline),
+                               name='polygon-pair-replacement-book', daemon=True).start()
+                    except RuntimeError as error:
+                        record.replacement.set_exception(GateSkip('BOOK_WAIT_TIMEOUT'))
+                        raise GateSkip('BOOK_WAIT_TIMEOUT') from error
+            return record, deadline
+
     def pin(self, participant, market, request):
         now = time.monotonic_ns()
         age_ms = time.time_ns() // 1_000_000 - request['sourceAtMs']
@@ -126,32 +186,49 @@ class PairPrebookBroker:
                 or type(expires_ms) is not int or expires_ms != request['sourceAtMs'] + 30_000):
             raise GateSkip('BOOK_BROKER_PROTOCOL')
         if (not 0 <= age_ms < 30_000 or type(start) is not int or not now - _SIGNAL_NS < start <= now
-                or type(deadline) is not int or not now < deadline <= now + _SIGNAL_NS
-                or request.get('refreshBeforeLease')):
+                or type(deadline) is not int or not now < deadline <= now + _SIGNAL_NS):
             raise GateSkip('BOOK_WAIT_TIMEOUT')
         expiry_ns = now + (30_000 - age_ms) * 1_000_000 - _COMMIT_RESERVE_NS
         deadline = min(deadline, expiry_ns)
         if deadline <= now:
             raise GateSkip('BOOK_WAIT_TIMEOUT')
         identity = fingerprint, market, request['sourceAtMs']
-        record = self._rendezvous(participant, market, execution, identity, signal_id, start, deadline, expiry_ns)
+        if request.get('refreshBeforeLease') is True:
+            record, cutoff = self._request_replacement(execution, identity, signal_id, participant,
+                                                       start, deadline, request.get('refusedBook'))
+            result = record.replacement
+        else:
+            record = self._rendezvous(participant, market, execution, identity, signal_id, start, deadline, expiry_ns)
+            result = record.result
+            cutoff = deadline
         try:
-            book = record.result.result(timeout=max(0, (deadline - time.monotonic_ns()) / NS))
+            book = result.result(timeout=max(0, (cutoff - time.monotonic_ns()) / NS))
         except FutureTimeout as error:
             raise GateSkip('BOOK_WAIT_TIMEOUT') from error
 
-        cutoff = record.common_deadline
+        cutoff = min(cutoff, record.common_deadline)
         gate = record.feed.gate
         if not gate.lock.acquire(timeout=max(0, (cutoff - time.monotonic_ns()) / NS)):
             raise GateSkip('BOOK_WAIT_TIMEOUT')
         try:
+            continuity = (gate.generation, gate.continuity)
+            if result is record.replacement and (
+                    continuity != record.refresh_continuity
+                    or book.source_time < record.refresh_stamp):
+                raise GateSkip('BOOK_WAIT_TIMEOUT')
             if (gate.books.get(book.key) != book or book.key in gate.invalidated
                     or gate.terminal or book.source_time < gate.delta_stamp):
                 raise GateSkip('BOOK_WAIT_TIMEOUT')
+            if result is record.result:
+                with self.changed:
+                    if record.initial_continuity is None:
+                        record.initial_continuity = continuity
+                    elif continuity != record.initial_continuity:
+                        raise GateSkip('BOOK_WAIT_TIMEOUT')
         finally:
             gate.lock.release()
         with self.changed:
-            if time.monotonic_ns() >= cutoff:
+            if time.monotonic_ns() >= cutoff or record.pinned is not book:
                 raise GateSkip('BOOK_WAIT_TIMEOUT')
             lower = max(max(proof_start, arrival) for proof_start, _, arrival in record.ready.values())
             return self.book_for(record, participant, lower, cutoff)

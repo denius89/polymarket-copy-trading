@@ -10,7 +10,7 @@ from pathlib import Path
 import runpy
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, RLock, Thread
+from threading import Barrier, Event, RLock, Thread
 import time
 from types import SimpleNamespace
 
@@ -32,7 +32,7 @@ def expect(reason):
 def run(folder):
     from book_engine import Signal
     from closed_polygon_capacity_book import AcquisitionJournal, CapacityBookBroker, CapacityBookGate
-    from closed_shared_polygon_book import BOOK_WAIT_NS, Book, BookingSocket, GateSkip, Handler, Market, PairBookUpdates, market_wire
+    from closed_shared_polygon_book import BOOK_WAIT_NS, Book, BookingSocket, GateSkip, Handler, Market, PairBookUpdates, PairContinuityGate, market_wire
     from paired_prebook import mark_claim_ready
 
     clock = time.monotonic_ns
@@ -45,8 +45,23 @@ def run(folder):
     broker = CapacityBookBroker(participants, time.monotonic() + 30, AcquisitionJournal(state))
     market = Market('polymarket', '0x' + '1' * 64, '2', '0x' + '3' * 40, 'closed')
     key = market.venue, market.market, market.token
+    continuity_gate = PairContinuityGate()
+    continuity_gate.key, continuity_gate.generation = key, 'continuity-fixture'
+    continuity_gate.changed = PairBookUpdates(continuity_gate.lock)
+    with continuity_gate.lock:
+        with_writer_waiting = Thread(
+            target=continuity_gate.ws_invalidated, args=(continuity_gate.generation,),
+            kwargs={'disconnected': True}, daemon=True)
+        with_writer_waiting.start()
+        deadline = time.monotonic() + 1
+        while not continuity_gate.changed.new_update_waits() and time.monotonic() < deadline:
+            time.sleep(.002)
+        assert continuity_gate.changed.new_update_waits()
+    with_writer_waiting.join(timeout=1)
+    assert not with_writer_waiting.is_alive() and continuity_gate.continuity == 1
     lock = RLock()
     book_state = SimpleNamespace(lock=lock, changed=PairBookUpdates(lock), books={}, invalidated=set(),
+                                 generation='fixture-connection', continuity=0,
                                  terminal=False, delta_stamp=0, utc=utc, clock=clock)
     prep = Future()
     prep.set_result(({}, 0))
@@ -58,11 +73,15 @@ def run(folder):
     def capture(_, source_at, deadline):
         acquired.append((source_at, clock(), deadline))
         assert second_sent.is_set()
-        book = Book(key, 'fixture', 1, 'fixture-revision', utc(), clock(), utc(),
+        while utc() < book_state.delta_stamp:
+            time.sleep(.001)
+        sequence = len(acquired)
+        book = Book(key, 'fixture', sequence, f'fixture-revision-{sequence}', utc(), clock(), utc(),
                     ((Fraction(49, 100), Fraction(2)),), ((Fraction(1, 2), Fraction(5)),),
-                    'fixed-levels', 'fixture-one-shot', True)
+                    'fixed-levels', f'fixture-{sequence}', True)
         with book_state.changed:
             book_state.books[key] = book
+            book_state.invalidated.discard(key)
         return book
 
     broker.acquire = capture
@@ -140,6 +159,13 @@ def run(folder):
                 with first.guard(wa, ba).commit_lock:
                     pass
             book_state.utc = utc
+            with book_state.changed:
+                book_state.delta_stamp = ba.source_time + 1
+            with expect('BOOK_WAIT_TIMEOUT'):
+                with first.guard(wa, ba).commit_lock:
+                    pass
+            with book_state.changed:
+                book_state.delta_stamp = 0
 
             alone = signal('b')
             with expect('BOOK_WAIT_TIMEOUT'):
@@ -147,15 +173,85 @@ def run(folder):
             with expect('BOOK_WAIT_TIMEOUT'):
                 snapshot(clients[participants[1]], alone, 2)
             assert len(acquired) == 1
+
+            changed = signal('c')
+            def invalidate():
+                with book_state.changed:
+                    previous = book_state.books[key]
+                    book_state.delta_stamp = previous.source_time + 1
+                    book_state.invalidated.add(key)
+
+            both_have_book = Barrier(2, action=invalidate, timeout=2)
+            both_have_replacement = Barrier(2, timeout=2)
+
+            def replace_before_open(client):
+                mark_claim_ready(changed.event, 3, changed.event['signalAtMs'] + 30_000, clock() + 10 * ns)
+                try:
+                    window = client.begin(changed, 250, 'fixture-market-delay')
+                    first_book = client.wait_candidate(window)
+                    both_have_book.wait()
+                    with expect('BOOK_CHANGED'):
+                        with client.guard(window, first_book).commit_lock:
+                            pass
+                    replacement = client.wait_candidate(window, recompute=True)
+                    both_have_replacement.wait()
+                    proof = {'book':{'revision': replacement.revision, 'evidenceRef':replacement.evidence_ref}}
+                    guard = client.guard(window, replacement)
+                    with guard.commit_lock:
+                        assert guard(window.signal.event, proof)
+                        assert guard(window.signal.event, proof)
+                    with expect('BOOK_WAIT_TIMEOUT'):
+                        with client.guard(window, replacement).commit_lock:
+                            pass
+                    return first_book, replacement
+                finally:
+                    client.finish()
+
+            with ThreadPoolExecutor(2) as pool:
+                trials = [pool.submit(replace_before_open, clients[name]) for name in participants]
+                a, b = [trial.result(timeout=5) for trial in trials]
+            assert a == b and a[0].evidence_ref != a[1].evidence_ref
+            assert len(acquired) == 3 and acquired[-1][2] <= acquired[-2][2]
+            disconnected = signal('d')
+            old_book_seen = Barrier(2, action=invalidate, timeout=2)
+            def disconnect():
+                with book_state.changed:
+                    book_state.continuity += 1
+                    book_state.delta_stamp = 0
+
+            both_refused = Barrier(2, action=disconnect, timeout=2)
+
+            def reject_after_disconnect(client):
+                mark_claim_ready(disconnected.event, 4, disconnected.event['signalAtMs'] + 30_000, clock() + 10 * ns)
+                try:
+                    window = client.begin(disconnected, 250, 'fixture-market-delay')
+                    old = client.wait_candidate(window)
+                    old_book_seen.wait()
+                    with expect('BOOK_CHANGED'):
+                        with client.guard(window, old).commit_lock:
+                            pass
+                    both_refused.wait()
+                    with expect('BOOK_WAIT_TIMEOUT'):
+                        client.wait_candidate(window, recompute=True)
+                finally:
+                    client.finish()
+
+            with ThreadPoolExecutor(2) as pool:
+                trials = [pool.submit(reject_after_disconnect, clients[name]) for name in participants]
+                for trial in trials:
+                    trial.result(timeout=5)
+            assert len(acquired) == 4
         finally:
             server.shutdown()
             loop.join()
 
     with closing(broker.journal.connect()) as db:
         claims = db.execute('SELECT execution FROM acquisitions').fetchall()
-    assert claims == [(paired.event['executionId'],)]
+    assert set(claims) == {(item.event['executionId'],) for item in (paired, changed, disconnected)}
     return {'sameBook': True, 'acquisitions': len(acquired), 'bothFinalFences': True, 'staleBookRefused': True,
-            'noReadWithOneClaim': True, 'latePeerCannotRevive': True, 'earlyPreviewDoesNotRead': True}
+            'noReadWithOneClaim': True, 'latePeerCannotRevive': True, 'earlyPreviewDoesNotRead': True,
+            'oneSharedReplacementBeforeOpen': True, 'replacementAfterOpenRefused': True,
+            'replacementAfterDisconnectRefused': True}
 
 
 def main():

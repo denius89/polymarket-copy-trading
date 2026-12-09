@@ -48,6 +48,53 @@ def main():
     shared = once(assets['closed_shared_polygon_book.py'],
                   'deadline = min(window.deadline_ns, self.clock() + BOOK_WAIT_NS)',
                   'deadline = min(window.deadline_ns, self.clock() + getattr(self, "request_wait_ns", BOOK_WAIT_NS))')
+    shared = once(shared, '\nclass MarketFeed:', '''
+class PairContinuityGate(HybridBookGate):
+    def __init__(self):
+        super().__init__()
+        self.continuity = 0
+
+    def configure(self, market, policy, baseline):
+        with self.changed:
+            previous = self.generation
+            generation = super().configure(market, policy, baseline)
+            if generation != previous:
+                self.continuity += 1
+            return generation
+
+    def ws_invalidated(self, generation, *, stamp=None, terminal=False, disconnected=False):
+        with self.changed:
+            if generation == self.generation and (disconnected or terminal):
+                self.continuity += 1
+            return super().ws_invalidated(generation, stamp=stamp, terminal=terminal, disconnected=disconnected)
+
+
+class MarketFeed:''')
+    shared = once(shared, 'self.gate = HybridBookGate()', 'self.gate = PairContinuityGate() if paired else HybridBookGate()')
+    shared = once(shared, '            if current != book or invalidated or terminal or newer_delta:',
+                  '''            if hasattr(record, 'open_refusals'):
+                with self.changed:
+                    continuity = (gate.generation, gate.continuity)
+                    if continuity != record.initial_continuity:
+                        raise GateSkip('BOOK_WAIT_TIMEOUT')
+                    same_record = self.signals.get(execution) is record and record.pinned is book
+                    if (opening and not terminal and same_record and not record.refreshed and not record.lease_granted
+                            and record.served == self.participants
+                            and (newer_delta or record.refused_book == evidence_ref)):
+                        record.refused_book = evidence_ref
+                        record.refresh_continuity = continuity
+                        record.refresh_stamp = max(record.refresh_stamp, gate.delta_stamp)
+                        record.open_refusals.add(participant)
+                        raise GateSkip('BOOK_CHANGED')
+            if current != book or invalidated or terminal or newer_delta:''')
+    shared = once(shared,
+                  '                        record.lease_granted = True\n                        record.refresh_allowed = False',
+                  '''                        if phase == 'open' and hasattr(record, 'opened_participants'):
+                            if participant in record.opened_participants:
+                                raise GateSkip('BOOK_WAIT_TIMEOUT')
+                            record.opened_participants.add(participant)
+                        record.lease_granted = True
+                        record.refresh_allowed = False''')
     quote = once(assets['closed_polygon_quote.py'],
                  "            self.prepared = (log, job['version'], binding, job)\n",
                  """            self.prepared = (log, job['version'], binding, job)
