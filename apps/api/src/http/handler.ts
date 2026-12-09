@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { InputError, parseCommandJson, parseQuery, uuid } from './input.ts';
 import { selectedUserProof } from './user-proof.ts';
-import { parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+import { parseAddressRequest, parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
 import { apiError } from '../paper/service.ts';
 import type { PaperService, PaperOperation, ApiReply } from '../paper/service.ts';
 import { c04Request, c05Request, c06Request } from '../paper/requests.ts';
@@ -19,7 +19,10 @@ function pathId(value:string):string {if(!uuid(value))throw new InputError();ret
 function route(method:string,path:string,query:string,body:Uint8Array):PaperOperation {
   if(method==='GET'){
     if(body.length)throw new InputError();
-    if(path==='/api/traders')return {kind:'catalog-list',request:parseListRequest(query)};
+    if(path==='/api/traders'){
+      if(new URLSearchParams(query).has('address'))return {kind:'catalog-address',request:parseAddressRequest(query)};
+      return {kind:'catalog-list',request:parseListRequest(query)};
+    }
     const card=/^\/api\/traders\/([^/]+)\/([^/]+)$/.exec(path);
     if(card)return {kind:'catalog-card',request:parseCardRequest(card[1],card[2],query)};
     const command=/^\/api\/commands\/([^/]+)$/.exec(path);

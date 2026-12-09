@@ -5,18 +5,21 @@ import { withPolygonTransaction, RpcRefusal, StorageRecordUnavailable, StorageUn
 import type { PolygonTransaction } from '../storage/transaction.ts';
 import { calculateEvaluationDeadline } from '../time/evaluation-deadline.ts';
 import type { CalendarProfile } from '../time/evaluation-deadline.ts';
+import { discoverTraderAddress } from '../catalog/address-discovery.ts';
+import { CatalogError } from '../catalog/contracts.ts';
 import { decodeSnapshot } from '../catalog/snapshot.ts';
 import { c04Request, c05Request, c06Request } from './requests.ts';
 import { decodeCommand, decodeDraft, decodeReview, decodeSession, timestamp } from './responses.ts';
 import { encodeRaw, RAW_ENCODING } from './raw-codec.ts';
 import type { createCursorCodec } from '../catalog/cursor.ts';
-import type { ListRequest, CardRequest } from '../catalog/contracts.ts';
+import type { AddressRequest, ListRequest, CardRequest } from '../catalog/contracts.ts';
 
 export interface TrustedUserProof {login_id: string; cookie_digest: string}
 export interface ApiReply {status: number; body: Record<string, unknown>}
 export type PaperOperation =
   | {kind:'identity'}
   | {kind:'catalog-list'; request:ListRequest}
+  | {kind:'catalog-address'; request:AddressRequest}
   | {kind:'catalog-card'; request:CardRequest}
   | {kind:'save'; draftId:string|null; body:unknown}
   | {kind:'validate'; body:unknown}
@@ -57,6 +60,19 @@ export class PaperService {
       if(operation.kind==='start'){
         body=c06Request(operation.body);
         if(!this.startEnabled)throw new StorageUnavailable();
+      }
+      if(operation.kind==='catalog-address'){
+        const {venueCode,address}=operation.request;
+        const snapshot=await withPolygonTransaction(this.pool,'read',async tx=>
+          decodeSnapshot(await tx.call('catalog_read',{auth,venue_code:venueCode}),venueCode),executionStartedAt);
+        const admitted=(wallet:string)=>snapshot.items.find(item=>item.dataOrigin==='public_api'&&item.externalTraderId===wallet)??null;
+        const direct=admitted(address);
+        if(direct)return {status:200,body:{trader:direct,profile:null,...navigation()}};
+        const remaining=Math.floor(executionStartedAt+5000-performance.now());
+        if(remaining<=0)throw new StorageUnavailable();
+        const profile=await discoverTraderAddress(venueCode,address,AbortSignal.timeout(remaining));
+        const matched=profile&&admitted(profile.externalTraderId);
+        return {status:200,body:{trader:matched,profile:matched?null:profile,...navigation()}};
       }
       return await withPolygonTransaction(this.pool,write?'command':'read',async tx=>{
         if(operation.kind==='identity') {
@@ -107,6 +123,7 @@ export class PaperService {
         return {status:reply.http,body:{...result,...await this.resultNavigation(tx,auth,result)}};
       },executionStartedAt);
     } catch(error) {
+      if(error instanceof CatalogError)return apiError(error.status,error.reasonCode);
       if(error instanceof InputError){
         if(error.reasonCode==='CATALOG_CHANGED')return catalogVenueId
           ?apiError(409,'CATALOG_CHANGED','select_trader',{venueId:catalogVenueId})

@@ -153,7 +153,7 @@ export function decodeSession(value: unknown, expectedId: string|null): RecordVa
   if(root.session===null){if(expectedId!==null)bad();return {session:null};}
   const s=record(root.session,{summary:v=>!!v&&typeof v==='object',settings:v=>!!v&&typeof v==='object',financialSnapshot:v=>!!v&&typeof v==='object'});
   const summary=record(s.summary,{...fields('sessionId venueId catalogSourceId traderId traderRevisionId settingsRevisionId',uuid),mode:one('paper'),traderDisplayName:str,
-    dataOrigin:one('synthetic'),lifecycle:one('active'),controlState:one('copying_not_connected'),contentState:one('EMPTY'),coverageState:one('no_trade_data'),
+    dataOrigin:one('synthetic','public_api'),lifecycle:one('active'),controlState:one('copying_not_connected'),contentState:one('EMPTY'),coverageState:one('no_trade_data'),
     ...fields('sessionVersion snapshotVersion',positiveVersion),...fields('asOf startedAt evaluationDeadlineAt createdAt updatedAt',timestamp),ianaTimezone:str,
     deadlineCalculationVersion:one('paper-evaluation-deadline-v1'),timezoneDatabaseVersion:str});
   if((expectedId!==null&&summary.sessionId!==expectedId)||summary.evaluationDeadlineAt<=summary.startedAt)bad();
@@ -161,7 +161,7 @@ export function decodeSession(value: unknown, expectedId: string|null): RecordVa
     sizingMode:one('fixed','percent'),...normalized,calculationVersion:one('paper-settings-calculation-v1'),signalMaxAgeSeconds:one(30),createdAt:timestamp});
   checkNormalization(settings,settings.sizingMode);
   const snapshot=record(s.financialSnapshot,{...fields('snapshotId sessionId settingsRevisionId',uuid),recordSchemaVersion:one('v1'),...fields('snapshotVersion sessionVersion ledgerSequence',positiveVersion),
-    projectionCalculationVersion:one('paper-empty-snapshot-v1'),lifecycle:one('active'),controlState:one('copying_not_connected'),contentState:one('EMPTY'),dataOrigin:one('synthetic'),coverageState:one('no_trade_data'),unit:one('virtual_USD'),
+    projectionCalculationVersion:one('paper-empty-snapshot-v1'),lifecycle:one('active'),controlState:one('copying_not_connected'),contentState:one('EMPTY'),dataOrigin:one('synthetic','public_api'),coverageState:one('no_trade_data'),unit:one('virtual_USD'),
     ...fields('initialFunding free equity',positiveMoney),...fields('reserved positionCost positionValue tradingResult',money),...fields('tradeCount positionCount orderCount',one('0')),...fields('asOf createdAt',timestamp)});
   for(const key of ['sessionId','settingsRevisionId','snapshotVersion','sessionVersion','asOf','lifecycle','controlState','contentState','dataOrigin','coverageState'])if(summary[key]!==snapshot[key])bad();
   if(settings.sessionId!==summary.sessionId||settings.settingsRevisionId!==summary.settingsRevisionId)bad();

@@ -43,11 +43,35 @@ export async function requestEmail(contextId:string,email:string,operationId:str
 export async function verifyEmail(contextId:string,challengeId:string,code:string,operationId:string):Promise<AuthReply> { const r=await post('/api/auth/verify',{requestSchemaVersion:'v1',commandType:'C02',authContextId:contextId,authOperationId:operationId,challengeId,code},{loginId:null});return r.data; }
 export async function verifyTotp(contextId:string,challengeId:string,code:string,operationId:string):Promise<AuthReply> { const r=await post('/api/auth/totp/verify',{requestSchemaVersion:'v1',commandType:'AUTH_TOTP_VERIFY',authContextId:contextId,authOperationId:operationId,challengeId,code},{loginId:null});return r.data; }
 export async function readAuthOperation(contextId:string,operationId:string,commandType:string):Promise<AuthReply> { const r=await api<AuthReply>(`/api/auth/contexts/${contextId}/operations/${operationId}${q}&commandType=${commandType}`,{}, {loginId:null});return r.data; }
+export type OwnTestCodeReply = {status:'ready';code:string;expiresAt:string}|{status:'pending';retryAfterSeconds:number};
+export async function readOwnTestCode(contextId:string,challengeId:string,signal?:AbortSignal):Promise<OwnTestCodeReply> {
+  const r=await api<unknown>('/api/test-otp/current',{
+    method:'POST',
+    body:JSON.stringify({requestSchemaVersion:'v1',authContextId:contextId,challengeId}),
+  },{loginId:null,signal});
+  const body=r.data;
+  if(!body||typeof body!=='object'||Array.isArray(body))throw new ApiError(502,'INVALID_TEST_CODE_RESPONSE');
+  const result=body as Record<string,unknown>;
+  if(r.status===200&&result.status==='ready'&&typeof result.code==='string'&&/^[0-9]{6}$/.test(result.code)&&typeof result.expiresAt==='string'&&Number.isFinite(Date.parse(result.expiresAt)))
+    return {status:'ready',code:result.code,expiresAt:result.expiresAt};
+  if(r.status===202&&result.status==='pending'&&result.retryAfterSeconds===5)
+    return {status:'pending',retryAfterSeconds:5};
+  throw new ApiError(502,'INVALID_TEST_CODE_RESPONSE');
+}
 export async function confirmLogin(loginId:string):Promise<{authenticated:boolean;user?:unknown;loginId:string}> { const r=await api<{authenticated:boolean;user?:unknown}>(`/api/me${q}`,{}, {loginId});const observed=r.headers.get('X-Shadow-Login-Id');if(!r.data.authenticated||observed!==loginId)throw new ApiError(401,'LOGIN_NOT_CONFIRMED');setSelectedLoginId(loginId);return {...r.data,loginId}; }
 export async function currentUser():Promise<{authenticated:boolean;user?:unknown;loginId:string}> { const loginId=getSelectedLoginId();if(!loginId)throw new ApiError(401,'AUTH_REQUIRED');return confirmLogin(loginId); }
 export interface Trader { traderId:string;venueId:string;venueCode:VenueCode;displayName:string;externalTraderId:string;dataOrigin:string;startAvailability:{available:boolean;capabilityReasonCode:string|null};observedAt:string }
 export interface TraderList { venueCode:VenueCode;items:Trader[];nextCursor:string|null }
 export async function getTraders(venueCode:VenueCode,cursor?:string,signal?:AbortSignal):Promise<TraderList> { const params=new URLSearchParams({requestSchemaVersion:'v1',venueCode,limit:'20'});if(cursor)params.set('cursor',cursor);const r=await api<TraderList>(`/api/traders?${params}`,{}, {signal});return r.data; }
+export interface TraderAddressReply {
+  trader: Trader | null;
+  profile: { externalTraderId: string; displayName: string | null; lastTradeAt: string | null } | null;
+}
+export async function findTraderByAddress(venueCode:VenueCode,address:string,signal:AbortSignal):Promise<TraderAddressReply> {
+  const params=new URLSearchParams({requestSchemaVersion:'v1',venueCode,address});
+  const reply=await api<TraderAddressReply>(`/api/traders?${params}`,{}, {signal});
+  return reply.data;
+}
 export async function getTrader(venueCode:VenueCode,traderId:string,signal?:AbortSignal):Promise<Trader> { const r=await api<{trader:Trader}>(`/api/traders/${venueCode}/${traderId}${q}`,{}, {signal});return r.data.trader; }
 export interface CopyInputs {selectedMode:'fixed'|'percent';rawBudget:string;rawFixedAmount:string;rawCopyPercent:string;rawMarketLimitPercent:string;rawDailyBuyLimitPercent:string;proposedTimezone:string|null}
 export interface CommandRef {actorRealm:'user'|'guest';actorId:string;commandType:'C04'|'C06';clientCommandId:string}
@@ -76,9 +100,9 @@ export async function launchSession(review:Review,commandId:string):Promise<Comm
 export async function resolveCommand(ref:CommandRef):Promise<{status:'committed'|'rejected'|'pending';receipt:CommandReceipt|null}> { const params=new URLSearchParams({requestSchemaVersion:'v1',commandType:ref.commandType,actorRealm:ref.actorRealm,actorId:ref.actorId});const r=await api<{status:'committed'|'rejected'|'pending';receipt:CommandReceipt|null}>(`/api/commands/${ref.clientCommandId}?${params}`);return r.data; }
 export interface MoneyValue { n:string; d:string }
 export interface CurrentSession {
-  summary:{mode:'paper';dataOrigin:'synthetic';traderDisplayName:string;venueId:string;controlState:string;contentState:string;asOf:string};
+  summary:{mode:'paper';dataOrigin:'synthetic'|'public_api';traderDisplayName:string;venueId:string;controlState:string;contentState:string;asOf:string};
   settings:{sizingMode:'fixed'|'percent';budget:MoneyValue;fixedAmount:MoneyValue|null;copyPercent:string|null;marketLimitPercent:string;dailyBuyLimitPercent:string};
-  financialSnapshot:{dataOrigin:'synthetic';controlState:string;free:MoneyValue;equity:MoneyValue;reserved:MoneyValue;positionValue:MoneyValue;tradingResult:MoneyValue;positionCount:string;orderCount:string;contentState:string;coverageState:string};
+  financialSnapshot:{dataOrigin:'synthetic'|'public_api';controlState:string;free:MoneyValue;equity:MoneyValue;reserved:MoneyValue;positionValue:MoneyValue;tradingResult:MoneyValue;positionCount:string;orderCount:string;contentState:string;coverageState:string};
 }
 export interface CurrentSessionResponse { session:CurrentSession|null }
 const record=(value:unknown):value is Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value);
@@ -91,7 +115,7 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
   if(!record(body.session))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
   const {summary,settings,financialSnapshot}=body.session;
   if(!record(summary)||!record(settings)||!record(financialSnapshot)||
-    summary.mode!=='paper'||summary.dataOrigin!=='synthetic'||typeof summary.traderDisplayName!=='string'||typeof summary.venueId!=='string'||
+    summary.mode!=='paper'||!['synthetic','public_api'].includes(String(summary.dataOrigin))||typeof summary.traderDisplayName!=='string'||typeof summary.venueId!=='string'||
     typeof summary.controlState!=='string'||typeof summary.contentState!=='string'||typeof summary.asOf!=='string'||Number.isNaN(Date.parse(summary.asOf))||
     !['fixed','percent'].includes(String(settings.sizingMode))||!moneyValue(settings.budget)||
     (settings.fixedAmount!==null&&!moneyValue(settings.fixedAmount))||
@@ -101,7 +125,7 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
     !moneyValue(financialSnapshot.reserved)||!moneyValue(financialSnapshot.positionValue)||
     !moneyValue(financialSnapshot.tradingResult)||!/^\d+$/.test(String(financialSnapshot.positionCount))||
     !/^\d+$/.test(String(financialSnapshot.orderCount))||typeof financialSnapshot.contentState!=='string'||
-    financialSnapshot.dataOrigin!=='synthetic'||typeof financialSnapshot.controlState!=='string'||
+    financialSnapshot.dataOrigin!==summary.dataOrigin||typeof financialSnapshot.controlState!=='string'||
     typeof financialSnapshot.coverageState!=='string'||summary.contentState!==financialSnapshot.contentState||
     summary.controlState!==financialSnapshot.controlState||
     (summary.contentState==='EMPTY'&&(summary.controlState!=='copying_not_connected'||financialSnapshot.positionCount!=='0'||financialSnapshot.orderCount!=='0'))
