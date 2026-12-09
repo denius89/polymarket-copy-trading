@@ -225,3 +225,13 @@ closed migration compared 16 scoped historical inputs. The original
 checks took 5,494.72 ms combined, and the indexed checks took 354.41 ms.
 These samples were taken outside a live pin. The exact active-window
 condition was independently reviewed and is still used at runtime.
+
+### Resuming the closed pair
+
+The retained signal 58061 reached both accounts with one book 7.105 s after
+the source event. A newer delta invalidated the book before either account
+opened its book lease. No quote, intent or cash debit was recorded. The
+expired signal was reconciled and retained by `retire-series-signal.sql`.
+The two balances and position counts matched the previous checkpoint.
+Continuation uses the same live and archive cursors and a newly witnessed
+Polygon head.
