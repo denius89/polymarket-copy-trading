@@ -262,3 +262,24 @@ On December 9 the already available backlog moved from 98708361 to
 probe under the real publisher identity rejected a fresh header in a
 transaction that was rolled back. No live window was open during this
 catch-up.
+
+### Admission recheck after one shared book
+
+Fresh ExchangeV3 signal 59551 reached both closed demos with one book.
+Both opened the book fence while the source snapshot was 29 ms old.
+The venue then published a newer delta. The final fence refused the
+snapshot at source ages of 1,854 and 1,941 ms. The two issuer stages took
+550 and 633 ms. The following accounting stages took 1,299 and 1,178 ms.
+There were no commits, cash debits or new Activity items. Positions stayed
+at 14 and 7. Available cash stayed at 100.050344 and 140.000187 virtual
+USD. The closed evidence receipt preserved source cursor 98733533 and
+archive cursor 98493726.
+
+`receipt-issuer-once.sql` leaves the original paired issuer unchanged.
+Canonical source, pinned admission window, prior jobs and block coverage
+are still checked by that issuer. The outer function keeps its locks,
+account-version verification, lease and archive proof checks and both
+book clocks. The archived path keeps its original checks. A rollback
+preview and installation revalidated both existing accounts on the
+dedicated database. The live speed-up and paired purchase remain to be
+measured on a fresh signal.
