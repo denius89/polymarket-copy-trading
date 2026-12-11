@@ -89,7 +89,8 @@ BEGIN
     OR live_buy_core.shape(reserve_request,'reserve') IS DISTINCT FROM true
     OR reserve_request->'sizingRevisionId' IS DISTINCT FROM seed->'settingsId'
     OR reserve_request->'admissionRevisionId' IS DISTINCT FROM seed->'settingsId'
-    OR reserve_request->'desiredNotional' IS DISTINCT FROM seed->'fixedAmount'
+    OR live_buy_core.cmp(live_buy_core.addq(reserve_request->'desiredNotional',reserve_request->'feeCashBound'),
+        seed->'fixedAmount') > 0
     OR (reserve_request->>'delayMs') IS DISTINCT FROM '0'
     OR (p_ticket->>'settleId')::uuid=(reserve_request->>'commandId')::uuid
     OR jsonb_typeof(p_ticket->'fills') IS DISTINCT FROM 'array'
