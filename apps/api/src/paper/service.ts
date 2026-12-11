@@ -9,7 +9,8 @@ import { discoverTraderAddress } from '../catalog/address-discovery.ts';
 import { CatalogError } from '../catalog/contracts.ts';
 import {decodeActivityBuy} from '../activity-live/reader.ts';
 import type {ActivityRequest} from '../activity-live/reader.ts';
-import { readCurrentFinancial } from '../live-buy/reader.ts';
+import { readAssignedLedger, resolveFinancialRoute } from '../live-buy/ledger-routing.ts';
+import { decodeBuySessionReply, readCurrentFinancial } from '../live-buy/reader.ts';
 import { decodeSnapshot } from '../catalog/snapshot.ts';
 import { c04Request, c05Request, c06Request } from './requests.ts';
 import { decodeCommand, decodeDraft, decodeReview, decodeSession, timestamp } from './responses.ts';
@@ -51,9 +52,11 @@ export class PaperService {
   private readonly calendar: CalendarProfile;
   private readonly startEnabled: boolean;
   private readonly financialReadEnabled: boolean;
-  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean; financialReadEnabled?:boolean}) {
+  private readonly financialLedgers?: ReadonlyMap<string, Pick<Pool,'connect'>>;
+  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean; financialReadEnabled?:boolean; financialLedgers?:ReadonlyMap<string,Pick<Pool,'connect'>>}) {
     this.pool=config.pool;this.cursor=config.cursor;this.calendar=config.calendar;this.startEnabled=config.startEnabled;
     this.financialReadEnabled=config.financialReadEnabled===true;
+    this.financialLedgers=config.financialLedgers;
   }
   async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
     let reference:Record<string,unknown>|undefined;
@@ -79,6 +82,29 @@ export class PaperService {
         const profile=await discoverTraderAddress(venueCode,address,AbortSignal.timeout(remaining));
         const matched=profile&&admitted(profile.externalTraderId);
         return {status:200,body:{trader:matched,profile:matched?null:profile,...navigation()}};
+      }
+      if (this.financialReadEnabled && this.financialLedgers &&
+          (operation.kind === 'session' || operation.kind === 'activity-live')) {
+        const sessionId = operation.kind === 'session' ? operation.sessionId : operation.request.sessionId;
+        const route = await withPolygonTransaction(this.pool, 'read',
+          tx => resolveFinancialRoute(tx, auth, sessionId), executionStartedAt);
+        if (route) {
+          return await readAssignedLedger(this.financialLedgers, route, executionStartedAt, async (tx, scope) => {
+            if (operation.kind === 'activity-live') {
+              const request = operation.request;
+              const activity = await tx.call('pm_routed_activity_v1', {
+                ...scope, after_sequence: request.afterSequence, limit: request.limit,
+              });
+              return {status:200, body:decodeActivityBuy(activity, request, true)};
+            }
+            const raw = await tx.call('pm_routed_session_v1', scope);
+            const result = 'session' in raw
+              ? decodeSession(raw, route.sessionId)
+              : {session:decodeBuySessionReply(raw, route.sessionId)};
+            if (!result.session) throw new StorageRecordUnavailable();
+            return {status:200, body:{...result,activityHistory:true,...navigation()}};
+          });
+        }
       }
       return await withPolygonTransaction(this.pool,write?'command':'read',async tx=>{
         if(operation.kind==='identity') {

@@ -13,7 +13,7 @@ const latestScoped=(session:string,after:string):boolean=>after==='latest' &&
     (session==='2d3c94e5-31f0-42fb-a93e-0b822f602cc1'||session==='a43fb6ea-3855-4dc2-a43e-dfabad9887f1');
 
 
-export function parseActivityQuery(sessionId:string,raw:string):ActivityRequest {
+export function parseActivityQuery(sessionId:string,raw:string,allowRoutedLatest=false):ActivityRequest {
   if(!uuid(sessionId))throw new InputError();
   const q:Record<string,string>=Object.create(null);
   for(const part of raw.split('&')){
@@ -24,14 +24,14 @@ export function parseActivityQuery(sessionId:string,raw:string):ActivityRequest 
     if(!['requestSchemaVersion','afterSequence','limit'].includes(k)||Object.hasOwn(q,k))throw new InputError();q[k]=v;
   }
   const afterSequence=q.afterSequence??'0',limit=q.limit??'50';
-  if(q.requestSchemaVersion!=='v1'||(!latestScoped(sessionId,afterSequence)&&!uint(afterSequence))||!/^(?:[1-9]|[1-9][0-9]|100)$/.test(limit))throw new InputError();
+  if(q.requestSchemaVersion!=='v1'||(!latestScoped(sessionId,afterSequence)&&!(allowRoutedLatest&&afterSequence==='latest')&&!uint(afterSequence))||!/^(?:[1-9]|[1-9][0-9]|100)$/.test(limit))throw new InputError();
   return {sessionId,afterSequence,limit:Number(limit)};
 }
 
 /** Closed decode inside the same SERIALIZABLE read transaction as guard + Q04. */
 export function decodeActivityLive(value:unknown,request:ActivityRequest):Record<string,unknown> {return decodeActivity(value,request,false);}
-export function decodeActivityBuy(value:unknown,request:ActivityRequest):Record<string,unknown> {return decodeActivity(value,request,true);}
-function decodeActivity(value:unknown,request:ActivityRequest,buy:boolean):Record<string,unknown> {
+export function decodeActivityBuy(value:unknown,request:ActivityRequest,routed=false):Record<string,unknown> {return decodeActivity(value,request,true,routed);}
+function decodeActivity(value:unknown,request:ActivityRequest,buy:boolean,routed=false):Record<string,unknown> {
   try {
     const r=exactObject(value,['http','binding','observation','items','page','session',...(buy?['schemaVersion']:[])]);
     if(buy&&r.schemaVersion!=='live-buy-activity-v1')bad();
@@ -64,7 +64,8 @@ function decodeActivity(value:unknown,request:ActivityRequest,buy:boolean):Recor
     if(!uint(p.afterSequence)||!uint(p.nextAfterSequence)||!uint(p.highWatermark)||typeof p.hasMore!=='boolean')bad();
     const after=BigInt(p.afterSequence as string),high=BigInt(p.highWatermark as string);
     const limit=BigInt(request.limit),expectedAfter=high>limit?high-limit:0n;
-    if(latestScoped(request.sessionId,request.afterSequence)?after!==expectedAfter:p.afterSequence!==request.afterSequence)bad();
+    const latest = latestScoped(request.sessionId,request.afterSequence) || (routed && request.afterSequence==='latest');
+    if(latest?after!==expectedAfter:p.afterSequence!==request.afterSequence)bad();
     if(binding===null&&(o.status!=='not_armed'||o.armedAt!==null||o.lastObservedAt!==null||high!==0n||after!==0n))bad();
     if(high<after||!Array.isArray(r.items)||r.items.length>request.limit)bad();
     const items=(r.items as unknown[]).slice();

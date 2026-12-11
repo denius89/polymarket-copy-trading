@@ -72,6 +72,26 @@ try {
   assert.equal(await one("SELECT demo_delivery.claim_activation(ARRAY['polymarket']) AS x").then(r=>r.x),null);
   stage='receipt query';
   const receipts=await db.query('SELECT outbox_id request_id,session_id FROM demo_delivery.start_receipts');
+  stage='closed C06 route registration';
+  for(const name of ['registry.sql','c06.sql'])
+    await db.exec(await readFile(new URL('routing/'+name,candidate),'utf8'));
+  const ledgers=[randomUUID(),randomUUID()];
+  for(const id of ledgers)await db.query('INSERT INTO pm_route.ledgers VALUES($1,true)',[id]);
+  const requestId=sid=>receipts.rows.find(r=>r.session_id===sid).request_id;
+  const assign=(request,id)=>one('SELECT pm_route.assign_c06($1,$2) AS route',[request,id]);
+  const route=(auth,sid)=>tx('polygon_executor',()=>rpc('pm_financial_route_v1',{auth,session_id:sid}));
+  await assert.rejects(assign(randomUUID(),ledgers[0]),error=>error.code==='55000');
+  for(const [index,sid] of ids.entries()){
+    const request=requestId(sid), ledger=ledgers[index], user=users[index];
+    assert.equal((await route(user.auth,sid)).ledgerId,null);
+    assert.deepEqual(await assign(request,ledger),{route:ledger});
+    assert.deepEqual(await assign(request,ledger),{route:ledger});
+    assert.deepEqual(await route(user.auth,null),{http:200,sessionId:sid,ownerId:user.uid,ledgerId:ledger});
+    assert.equal((await route(users[1-index].auth,sid)).http,404);
+    await assert.rejects(assign(request,ledgers[1-index]),error=>error.code==='55000');
+    await assert.rejects(tx('polygon_executor',()=>assign(request,ledger)),error=>error.code==='42501');
+  }
+  stage='prepare scoped writers';
   const prepare=await readFile(new URL('prepare.sql',candidate),'utf8');
   const status=await readFile(new URL('read-prepared.sql',candidate),'utf8');
   const staged={

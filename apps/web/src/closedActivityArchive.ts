@@ -20,8 +20,8 @@ const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{
 const date=(value:unknown):value is string=>typeof value==='string'&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
 const label=(value:unknown,max:number):value is string|null=>value===null||(typeof value==='string'&&value.trim().length>0&&[...value].length<=max&&!/\p{Cc}/u.test(value));
 
-export function readArchiveBatch(value:unknown,sessionId:string,cursor:Cursor,limit:bigint):Batch {
-  if(!isClosedActivitySession(sessionId)||!object(value)||value.sessionId!==sessionId
+export function readArchiveBatch(value:unknown,sessionId:string,cursor:Cursor,limit:bigint,routed=false):Batch {
+  if(!(routed?uuid(sessionId):isClosedActivitySession(sessionId))||!object(value)||value.sessionId!==sessionId
     ||(value.schemaVersion!=='live-buy-activity-v1'&&value.schemaVersion!=='paper-source-activity-v3')
     ||!object(value.page)||!Array.isArray(value.items)||value.items.length>50)throw invalid();
   const {page}=value;
@@ -50,7 +50,7 @@ export function readArchiveBatch(value:unknown,sessionId:string,cursor:Cursor,li
 export function createClosedArchivePager(
   sessionId:string, signal:AbortSignal,
   read:(cursor:string,limit:number)=>Promise<unknown>,
-  publish:(state:ArchiveState)=>void, fail:(error:unknown)=>void,
+  publish:(state:ArchiveState)=>void, fail:(error:unknown)=>void, routed=false,
 ) {
   let latest:Batch|null=null;
   let lower=0n;
@@ -58,7 +58,7 @@ export function createClosedArchivePager(
   let busy=false;
   async function get(cursor:Cursor,count:bigint) {
     const raw=await read(String(cursor),Number(count));
-    return signal.aborted?null:readArchiveBatch(raw,sessionId,cursor,count);
+    return signal.aborted?null:readArchiveBatch(raw,sessionId,cursor,count,routed);
   }
   function merged(batch:Batch,current:Map<string,ArchiveItem>) {
     const next=new Map(current);

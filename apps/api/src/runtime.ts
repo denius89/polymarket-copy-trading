@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 import pg from 'pg';
-import { exactObject, parseCommandJson } from './http/input.ts';
+import { exactObject, parseCommandJson, uuid } from './http/input.ts';
 import { paperHandler } from './http/handler.ts';
 import { credentialKeyReader } from './http/user-proof.ts';
 import { createCursorCodec } from './catalog/cursor.ts';
@@ -23,7 +23,9 @@ function privateFile(path:string):unknown {
 }
 
 export async function startPaperRuntime(configPath:string) {
-  const c=exactObject(privateFile(configPath),['profile','origin','databaseUrl','credentialKeyFile','cursorKeyFile','calendarProfile','startEnabled','bindHost','port','ingress']);
+  const rawConfig = privateFile(configPath);
+  const hasFinancialLedgers = !!rawConfig && typeof rawConfig === 'object' && Object.hasOwn(rawConfig,'financialLedgers');
+  const c=exactObject(rawConfig,['profile','origin','databaseUrl','credentialKeyFile','cursorKeyFile','calendarProfile','startEnabled','bindHost','port','ingress',...(hasFinancialLedgers?['financialLedgers']:[])]);
   if(c.profile!=='polygon-paper-v1'||typeof c.origin!=='string'||typeof c.databaseUrl!=='string'||
     typeof c.credentialKeyFile!=='string'||typeof c.cursorKeyFile!=='string'||typeof c.startEnabled!=='boolean'||
     !['127.0.0.1','0.0.0.0'].includes(c.bindHost as string)||!Number.isInteger(c.port)||(c.port as number)<1024||(c.port as number)>65535)throw new StorageUnavailable();
@@ -61,20 +63,44 @@ export async function startPaperRuntime(configPath:string) {
   };
   readKeys();
   const cursor=await createCursorCodec(readKeys);
+  let ledgerConfigs: {id:string; socketDirectory:string; database:string; role:string}[] | undefined;
+  if (hasFinancialLedgers) {
+    if (!Array.isArray(c.financialLedgers) || c.financialLedgers.length < 1 || c.financialLedgers.length > 16)
+      throw new StorageUnavailable();
+    const seen = new Set<string>();
+    ledgerConfigs = c.financialLedgers.map(value => {
+      const row = exactObject(value,['id','socketDirectory','database','role']);
+      if (!uuid(row.id) || seen.has(row.id as string) ||
+          typeof row.socketDirectory !== 'string' || !/^\/run\/(shadow|cct)-[a-z0-9-]+$/.test(row.socketDirectory) ||
+          typeof row.database !== 'string' || !/^[a-z][a-z0-9_]{0,62}$/.test(row.database) ||
+          typeof row.role !== 'string' || !/^pm_route_reader_[a-z0-9_]{1,32}$/.test(row.role))
+        throw new StorageUnavailable();
+      seen.add(row.id as string);
+      return row as NonNullable<typeof ledgerConfigs>[number];
+    });
+  }
+  const financialLedgers = ledgerConfigs && new Map(ledgerConfigs.map(row => {
+    const ledger = new pg.Pool({host:row.socketDirectory,database:row.database,user:row.role,max:2,
+      connectionTimeoutMillis:5000,idleTimeoutMillis:10000,application_name:'shadow-polymarket-ledger-reader'});
+    ledger.on('error',()=>{});
+    return [row.id,ledger];
+  }));
   const pool=new pg.Pool({connectionString:c.databaseUrl,max:4,connectionTimeoutMillis:5000,idleTimeoutMillis:10000,application_name:'shadow-polygon-paper-api'});
   // A broken idle connection is discarded by pg. Never print driver messages containing connection data.
   pool.on('error',()=>{});
   const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled,
-    financialReadEnabled:process.env.POLYGON_FINANCIAL_READ_ENABLED==='1'});
-  const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress});
+    financialReadEnabled:process.env.POLYGON_FINANCIAL_READ_ENABLED==='1',financialLedgers});
+  const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress,
+    allowRoutedLatest:financialLedgers!==undefined&&process.env.POLYGON_FINANCIAL_READ_ENABLED==='1'});
   const server=createServer((req,res)=>{
     void handler(req,res).catch(()=>{if(!res.destroyed)res.destroy();});
   });
   server.headersTimeout=5000;server.requestTimeout=5000;server.keepAliveTimeout=5000;server.maxHeadersCount=64;
   server.on('clientError',(_error,socket)=>{if(socket.writable)socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');});
+  const closePools = () => Promise.all([pool,...(financialLedgers?.values() ?? [])].map(connection=>connection.end()));
   try {await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(c.port as number,c.bindHost as string,()=>resolve());});}
-  catch {await pool.end();throw new StorageUnavailable();}
-  return {server,pool,async close(){await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await pool.end();}};
+  catch {await closePools();throw new StorageUnavailable();}
+  return {server,pool,async close(){await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await closePools();}};
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

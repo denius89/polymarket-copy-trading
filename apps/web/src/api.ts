@@ -112,6 +112,7 @@ export interface CurrentSessionResponse {
   session:CurrentSession|null;
   buySession?:BuySession;
   limitlessBuy?:LimitlessBuySnapshot|null;
+  activityHistory?:true;
 }
 const record=(value:unknown):value is Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value);
 const moneyValue=(value:unknown):value is MoneyValue=>record(value)&&typeof value.n==='string'&&/^\d+$/.test(value.n)&&typeof value.d==='string'&&/^[1-9]\d*$/.test(value.d);
@@ -119,12 +120,14 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
   const r=await api<unknown>(`/api/sessions/current${q}`,{}, {signal});
   const body=r.data;
   if(!record(body)||!('session' in body))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+  if(Object.hasOwn(body,'activityHistory')&&body.activityHistory!==true)throw new ApiError(502,'INVALID_SESSION_RESPONSE');
+  const activityHistory=body.activityHistory===true?{activityHistory:true as const}:{};
   if(body.session===null)return {session:null};
   if(!record(body.session))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
   if(['live-buy-session-v1','live-buy-session-v2','live-buy-session-v3'].includes(String(body.session.schemaVersion))){
     const buySession=decodeBuySession(body.session);
     if(!buySession||Object.hasOwn(body,'limitlessBuy'))throw new ApiError(502,'INVALID_SESSION_RESPONSE');
-    return {session:null,buySession};
+    return {session:null,buySession,...activityHistory};
   }
   const {summary,settings,financialSnapshot}=body.session;
   if(!record(summary)||!record(settings)||!record(financialSnapshot)||
@@ -144,7 +147,7 @@ export async function currentSession(signal?:AbortSignal):Promise<CurrentSession
     (summary.contentState==='EMPTY'&&(summary.controlState!=='copying_not_connected'||financialSnapshot.positionCount!=='0'||financialSnapshot.orderCount!=='0'))
   )throw new ApiError(502,'INVALID_SESSION_RESPONSE');
   const session=body.session as unknown as CurrentSession;
-  if(!Object.hasOwn(body,'limitlessBuy'))return {session};
+  if(!Object.hasOwn(body,'limitlessBuy'))return {session,...activityHistory};
   if(session.summary.dataOrigin!=='public_api')throw new ApiError(502,'INVALID_SESSION_RESPONSE');
   if(body.limitlessBuy===null)return {session,limitlessBuy:null};
   const snapshot=decodeLimitlessBuySnapshot(body.limitlessBuy,session.summary.sessionId);

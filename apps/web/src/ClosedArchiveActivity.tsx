@@ -7,7 +7,7 @@ import './closed-activity-archive.css';
 
 const pageSize=20;
 
-export function ClosedArchiveActivity({sessionId,trader,locale}:{sessionId:string;trader:string;locale:Locale}) {
+export function ClosedArchiveActivity({sessionId,trader,locale,routed=false}:{sessionId:string;trader:string;locale:Locale;routed?:boolean}) {
   const [history,setHistory]=useState<ArchiveState|null>(null);
   const [failure,setFailure]=useState<unknown>(null);
   const [page,setPage]=useState(1);
@@ -22,11 +22,11 @@ export function ClosedArchiveActivity({sessionId,trader,locale}:{sessionId:strin
       const {data}=await api<unknown>(`/api/sessions/${sessionId}/activity?${query}`,{},{signal:controller.signal,loginId});
       if(loginId!==getSelectedLoginId())throw new ApiError(401,'AUTH_REQUIRED');
       return data;
-    },setHistory,setFailure);
+    },setHistory,setFailure,routed);
     pager.current=reader;
     void reader.refresh();
     return ()=>{controller.abort();pager.current=null;};
-  },[sessionId,loginId]);
+  },[sessionId,loginId,routed]);
   const needsLogin=failure instanceof ApiError&&failure.status===401;
   const items=(needsLogin?[]:history?.items??[]).filter(item=>status==='all'||item.status===status);
   const pages=Math.max(1,Math.ceil(items.length/pageSize));

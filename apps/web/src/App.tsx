@@ -155,14 +155,15 @@ function SessionListPage({kind}:{kind:'positions'|'activity'}) {
   const portfolio=isPositions?portfolioFrom(data):null;
   const limitlessActivity=isPositions?null:data?.limitlessBuy;
   const archiveId=data?.buySession?.sessionId??data?.session?.summary.sessionId;
-  const closedArchive=!isPositions&&import.meta.env.VITE_SHADOW_CLOSED_ACTIVITY_LATEST==='1'
-    &&archiveId!==undefined&&isClosedActivitySession(archiveId);
+  const routedArchive=data?.activityHistory===true;
+  const closedArchive=!isPositions&&archiveId!==undefined&&(routedArchive||
+    (import.meta.env.VITE_SHADOW_CLOSED_ACTIVITY_LATEST==='1'&&isClosedActivitySession(archiveId)));
   const archiveTrader=data?.buySession?.context.summary.traderDisplayName??session?.summary.traderDisplayName??'';
   return <Frame title={t[kind]} className="web-list-page" subtitle={isPositions?(locale==='ru'?'Позиции выбранной демо-сессии':'Positions in your demo session'):(locale==='ru'?'События выбранной демо-сессии':'Events in your demo session')}>
     <SessionReadState loading={loading} error={error} onRetry={reload}>
       {portfolio&&<PortfolioPositions portfolio={portfolio} locale={locale}/>}
       {closedArchive&&<Card className="web-list-card">
-        <ClosedArchiveActivity key={archiveId+':'+getSelectedLoginId()} sessionId={archiveId} trader={archiveTrader} locale={locale}/>
+        <ClosedArchiveActivity key={archiveId+':'+getSelectedLoginId()} sessionId={archiveId} routed={routedArchive} trader={archiveTrader} locale={locale}/>
       </Card>}
       {limitlessActivity&&<LimitlessActivity snapshot={limitlessActivity} trader={archiveTrader} locale={locale}/>}
       {!closedArchive&&!isPositions&&data?.buySession&&<Notice>{locale==='ru'?'История этой сессии пока недоступна.':'Activity for this session is unavailable.'}</Notice>}
