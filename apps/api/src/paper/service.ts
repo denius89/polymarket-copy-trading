@@ -9,6 +9,7 @@ import { discoverTraderAddress } from '../catalog/address-discovery.ts';
 import { CatalogError } from '../catalog/contracts.ts';
 import {decodeActivityBuy} from '../activity-live/reader.ts';
 import type {ActivityRequest} from '../activity-live/reader.ts';
+import {readImportedActivity, readImportedSession} from '../live-buy/imported-reader.ts';
 import { readAssignedLedger, resolveFinancialRoute } from '../live-buy/ledger-routing.ts';
 import { decodeBuySessionReply, readCurrentFinancial } from '../live-buy/reader.ts';
 import { decodeSnapshot } from '../catalog/snapshot.ts';
@@ -89,13 +90,21 @@ export class PaperService {
         const route = await withPolygonTransaction(this.pool, 'read',
           tx => resolveFinancialRoute(tx, auth, sessionId), executionStartedAt);
         if (route) {
+          const base = route.imported && operation.kind === 'session'
+            ? await withPolygonTransaction(this.pool, 'read', tx => tx.call('q04_session',
+              {auth, session_id:route.sessionId}), executionStartedAt)
+            : null;
           return await readAssignedLedger(this.financialLedgers, route, executionStartedAt, async (tx, scope) => {
             if (operation.kind === 'activity-live') {
               const request = operation.request;
-              const activity = await tx.call('pm_routed_activity_v1', {
+              const activity = await tx.call(route.imported?'pm_imported_activity_v1':'pm_routed_activity_v1', {
                 ...scope, after_sequence: request.afterSequence, limit: request.limit,
               });
-              return {status:200, body:decodeActivityBuy(activity, request, true)};
+              return {status:200, body:route.imported?readImportedActivity(activity,request):decodeActivityBuy(activity, request, true)};
+            }
+            if (route.imported) {
+              const raw = await tx.call('pm_imported_state_v1',scope);
+              return {status:200,body:{...readImportedSession(raw,base,route.sessionId),activityHistory:true,...navigation()}};
             }
             const raw = await tx.call('pm_routed_session_v1', scope);
             const result = 'session' in raw

@@ -9,15 +9,16 @@ export async function resolveFinancialRoute(
 ) {
   const raw = await tx.call('pm_financial_route_v1', {auth, session_id: sessionId});
   try {
-    const route = exactObject(raw, ['http', 'sessionId', 'ownerId', 'ledgerId']);
-    if (route.http !== 200 || !uuid(route.ownerId) ||
+    const route = exactObject(raw, ['http', 'sessionId', 'ownerId', 'ledgerId',
+      ...(Object.hasOwn(raw,'imported') ? ['imported'] : [])]);
+    if ((route.imported !== undefined && typeof route.imported !== 'boolean') || route.http !== 200 || !uuid(route.ownerId) ||
         (route.sessionId !== null && !uuid(route.sessionId)) ||
         (sessionId !== null && route.sessionId !== sessionId) ||
         (route.ledgerId !== null && (!uuid(route.ledgerId) || !uuid(route.sessionId)))) {
       throw new StorageRecordUnavailable();
     }
     return route.ledgerId === null ? null : {
-      sessionId: route.sessionId as string, ownerId: route.ownerId as string, ledgerId: route.ledgerId as string,
+      sessionId: route.sessionId as string, ownerId: route.ownerId as string, ledgerId: route.ledgerId as string, imported: route.imported === true,
     };
   } catch {
     throw new StorageRecordUnavailable();

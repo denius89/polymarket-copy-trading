@@ -3,10 +3,6 @@ BEGIN;
 SET LOCAL search_path = pg_catalog;
 -- The exporter and legacy enrollment take the same row lock. After a
 -- successful export, the original ledger cannot start collecting that session.
-CREATE TABLE pm_route.exported_c06 (
-    session_id uuid PRIMARY KEY REFERENCES pm_route.sessions,
-    opening_record jsonb NOT NULL
-);
 CREATE FUNCTION pm_route.refuse_legacy_c06_assignment() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN

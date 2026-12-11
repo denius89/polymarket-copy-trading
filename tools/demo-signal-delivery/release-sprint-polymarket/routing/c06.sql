@@ -10,6 +10,12 @@ BEGIN
 END
 $gate$;
 
+CREATE TABLE IF NOT EXISTS pm_route.exported_c06 (
+    session_id uuid PRIMARY KEY REFERENCES pm_route.sessions,
+    opening_record jsonb NOT NULL
+);
+REVOKE ALL ON TABLE pm_route.exported_c06 FROM PUBLIC,polygon_executor;
+
 -- Uses the original C06 receipt and the observer's request. UUIDs of an owner
 -- or session supplied by the provisioning caller never determine the assignment.
 CREATE FUNCTION pm_route.assign_c06(p_request uuid, p_ledger uuid)
@@ -71,7 +77,8 @@ BEGIN
     ledger := pm_route.lookup(sid,owner_id);
     IF ledger IS NULL AND EXISTS (SELECT FROM pm_route.sessions WHERE session_id=sid)
     THEN RETURN polygon.err('RECORD_UNAVAILABLE'); END IF;
-    RETURN jsonb_build_object('http',200,'sessionId',sid,'ownerId',owner_id,'ledgerId',ledger);
+    RETURN jsonb_build_object('http',200,'sessionId',sid,'ownerId',owner_id,'ledgerId',ledger,
+        'imported',EXISTS(SELECT FROM pm_route.exported_c06 WHERE session_id=sid));
 END
 $$;
 

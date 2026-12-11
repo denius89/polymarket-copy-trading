@@ -22,7 +22,8 @@ const label=(value:unknown,max:number):value is string|null=>value===null||(type
 
 export function readArchiveBatch(value:unknown,sessionId:string,cursor:Cursor,limit:bigint,routed=false):Batch {
   if(!(routed?uuid(sessionId):isClosedActivitySession(sessionId))||!object(value)||value.sessionId!==sessionId
-    ||(value.schemaVersion!=='live-buy-activity-v1'&&value.schemaVersion!=='paper-source-activity-v3')
+    ||(value.schemaVersion!=='live-buy-activity-v1'&&value.schemaVersion!=='paper-source-activity-v3'&&
+      !(routed&&value.schemaVersion==='paper-imported-buy-activity-v1'))
     ||!object(value.page)||!Array.isArray(value.items)||value.items.length>50)throw invalid();
   const {page}=value;
   if(!sequence(page.afterSequence)||!sequence(page.nextAfterSequence)||!sequence(page.highWatermark))throw invalid();
@@ -31,6 +32,11 @@ export function readArchiveBatch(value:unknown,sessionId:string,cursor:Cursor,li
   if(after!==(cursor==='latest'?pageStart(high):cursor)||expected<0n
     ||end!==after+expected||value.items.length!==Number(expected)||page.hasMore!==(end<high))throw invalid();
   const items=value.items.map((row,index):ArchiveItem=>{
+    if(value.schemaVersion==='paper-imported-buy-activity-v1'){
+      if(!object(row)||!uuid(row.executionId)||row.sequence!==String(after+BigInt(index)+1n)||!date(row.settledAt))throw invalid();
+      return {activityId:row.executionId,executionId:row.executionId,sequence:row.sequence,
+        at:row.settledAt,market:null,outcome:null,side:'BUY',status:'filled'};
+    }
     if(!object(row)||!uuid(row.activityId)||row.sequence!==String(after+BigInt(index)+1n)
       ||!object(row.source)||row.source.venueCode!=='polymarket'||!date(row.source.sourceOccurredAt)
       ||!object(row.trade)||!label(row.trade.marketTitle,2048)||!label(row.trade.outcome,256)

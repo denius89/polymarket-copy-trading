@@ -86,7 +86,7 @@ try {
     assert.equal((await route(user.auth,sid)).ledgerId,null);
     assert.deepEqual(await assign(request,ledger),{route:ledger});
     assert.deepEqual(await assign(request,ledger),{route:ledger});
-    assert.deepEqual(await route(user.auth,null),{http:200,sessionId:sid,ownerId:user.uid,ledgerId:ledger});
+    assert.deepEqual(await route(user.auth,null),{http:200,sessionId:sid,ownerId:user.uid,ledgerId:ledger,imported:false});
     assert.equal((await route(users[1-index].auth,sid)).http,404);
     await assert.rejects(assign(request,ledgers[1-index]),error=>error.code==='55000');
     await assert.rejects(tx('polygon_executor',()=>assign(request,ledger)),error=>error.code==='42501');
