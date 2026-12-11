@@ -22,12 +22,18 @@ export async function assertLedger(client, route, sessionId, ownerId) {
   }
 }
 
-export async function withLedger(route, sessionId, ownerId, write, work) {
-  const client = await route.pool.connect();
+export function withLedger(route, sessionId, ownerId, write, work) {
+  return inLedgerTransaction(route.pool, write, async client => {
+    await assertLedger(client, route, sessionId, ownerId);
+    return work(client);
+  });
+}
+
+export async function inLedgerTransaction(pool, write, work) {
+  const client = await pool.connect();
   let completed = false;
   try {
     await client.query(write ? 'BEGIN ISOLATION LEVEL SERIALIZABLE' : 'BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
-    await assertLedger(client, route, sessionId, ownerId);
     const result = await work(client);
     await client.query('COMMIT');
     completed = true;
