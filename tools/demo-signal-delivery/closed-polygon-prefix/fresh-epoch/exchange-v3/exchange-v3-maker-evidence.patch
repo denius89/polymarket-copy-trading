@@ -1,0 +1,126 @@
+--- a/direct_polygon_buy.py
++++ b/direct_polygon_buy.py
+@@ -12,7 +12,7 @@
+ from hybrid_book import HybridBookGate
+ from maker_collector import fee_for_copy
+ from maker_core import identity as maker_identity
+-from market_policy import prepare_market, verify_observed_fee
++from market_policy import prepare_market, verify_observed_fee, verify_v3_maker_source_fee
+ from personal_pg import read_call
+ from personal_range import header, utc_ms
+ from personal_source import market_binding, normalize_fill
+@@ -165,6 +165,16 @@
+     return pinned_log(wallet, log)
+
+
++def verify_source_fee(resolved, policy, exchange, *, permit_v3_maker=False):
++    match = resolved.event['venueReceipt']['match']
++    if match['role'] == 'maker' and exchange != EXCHANGE_V3:
++        fee_for_copy(resolved, policy, exchange)
++    elif match['role'] == 'maker' and permit_v3_maker:
++        verify_v3_maker_source_fee(resolved, policy, exchange)
++    else:
++        verify_observed_fee(resolved, policy, exchange)
++
++
+ def run_direct_polygon(adapter, wallet, stop, deadline, report, *, buy_budget, start_ms=0):
+     transport = adapter.transport
+     wake = transport.queue_wake
+@@ -218,11 +228,7 @@
+                 parameters = params.submit(local_gate.prepare_market, market)
+                 resolved = build_resolution(job, rpc, binding, first_at, first_ns)
+                 (delay, delay_ref, policy, baseline, exchange), _ = parameters.result()
+-            if (resolved.event['venueReceipt']['match']['role'] == 'maker'
+-                    and exchange != EXCHANGE_V3):
+-                fee_for_copy(resolved, policy, exchange)
+-            else:
+-                verify_observed_fee(resolved, policy, exchange)
++            verify_source_fee(resolved, policy, exchange, permit_v3_maker=permit_v3_maker)
+             local_gate.configure(market, policy, baseline)
+             local_gate.start_market_delay(resolved, validate, delay)
+             # The capacity broker retains one execution snapshot. Warm the market
+@@ -255,6 +261,7 @@
+                             '2d3c94e5-31f0-42fb-a93e-0b822f602cc1',
+                             'a43fb6ea-3855-4dc2-a43e-dfabad9887f1')):
+         raise RuntimeError('Independent admission requires the two closed demo assignments')
++    permit_v3_maker = independent and os.environ.get('CCT_CLOSED_PAIR_V3_MAKER_EVIDENCE') == '1'
+     if ahead is not None:
+         if independent:
+             transport.published_preparation = ahead
+@@ -318,11 +325,7 @@
+                             parameters = pool.submit(load_parameters, market)
+                             resolved = build_resolution(job, rpc, binding, first_at, first_ns)
+                             (delay, delay_ref, policy, baseline, exchange), _ = parameters.result()
+-                        if (resolved.event['venueReceipt']['match']['role'] == 'maker'
+-                    and exchange != EXCHANGE_V3):
+-                            fee_for_copy(resolved, policy, exchange)
+-                        else:
+-                            verify_observed_fee(resolved, policy, exchange)
++                        verify_source_fee(resolved, policy, exchange)
+                         if books is None:
+                             gate.configure(market, policy, baseline)
+                         else:
+--- a/market_policy.py
++++ b/market_policy.py
+@@ -1,6 +1,7 @@
+ """Read a Polymarket BUY policy and bind its fees to the observed CTF form."""
+ from concurrent.futures import ThreadPoolExecutor
+ from decimal import Decimal
++from fractions import Fraction
+ from time import monotonic_ns
+ from urllib.parse import urlencode
+
+@@ -185,3 +186,53 @@
+         raise FeeEvidenceError('FEE_V3_OBSERVED_AMOUNTS_UNPROVEN')
+     policy['evidenceRef'].append('observed-polymarket-exchange-v3-taker:sha256:'
+                                  + resolved.event['venueReceipt']['evidenceRef'])
++
++
++def verify_v3_maker_source_fee(resolved, policy, exchange):
++    """Use the matched taker's witnessed rate for the copy, never the maker's zero fee."""
++    source = resolved.event['venueReceipt']
++    match, proof = source['match'], resolved.evidence
++    binding = proof['marketBinding']
++    position = positions_for(match['outcomeId'])
++    if (exchange != EXCHANGE_V3 or match['exchange'] != exchange or match['role'] != 'maker'
++            or match['side'] != 'BUY' or rational(policy['feeRate']) != RATE
++            or policy['feeModel'] != 'polymarket-v2-single-match' or policy['feeRounding'] != 'floor-5dp'
++            or binding['protocol'] != 'v2' or position is None
++            or (position[0], match['outcomeId']) != (binding['conditionId'], binding['tokenId'])
++            or match['marketId'] != binding['conditionId']):
++        raise FeeEvidenceError('FEE_V3_MAKER_PROFILE_UNPROVEN')
++    logs = proof['receipt']['logs']
++    maker_at = match['receiptOrdinal']
++    maker = logs[maker_at]
++    maker_topics, maker_words = decode(maker, 7, 4)
++    if (maker['address'].lower() != exchange or maker_topics[0] != FILL
++            or uint(maker['logIndex']) != match['logIndex'] or maker_topics[1] != match['orderHash']
++            or '0x' + maker_topics[2][-40:] != match['wallet']
++            or (maker_words[0], str(maker_words[1]), maker_words[4]) != (0, match['outcomeId'], 0)):
++        raise FeeEvidenceError('FEE_V3_MAKER_FILL_UNPROVEN')
++
++    taker_fills = []
++    for row in logs[maker_at + 1:]:
++        if row['address'].lower() != exchange or not row.get('topics'):
++            continue
++        signature = row['topics'][0].lower()
++        if signature == MATCH:
++            taker_topics, taker_words = decode(row, 4, 3)
++            break
++        if signature == FILL:
++            taker_fills.append(decode(row, 7, 4))
++    else:
++        raise FeeEvidenceError('FEE_V3_MATCHED_TAKER_UNPROVEN')
++
++    side, token, given, received = taker_words
++    paired_side = ((side == 1 and str(token) == match['outcomeId'])
++                   or (side == 0 and str(token) in position[1] and str(token) != match['outcomeId']))
++    if not paired_side or taker_topics[2] != maker_topics[3]:
++        raise FeeEvidenceError('FEE_V3_MATCHED_TAKER_UNPROVEN')
++    fees = [words[4] for topics, words in taker_fills
++            if topics[1:3] == taker_topics[1:3] and words[:4] == taker_words]
++    shares, gross = (received, given) if side == 0 else (given, received)
++    if (not 0 < gross < shares or len(fees) != 1 or fees[0] <= 0
++            or fees[0] != fee_micros(Fraction(gross, 1_000_000), Fraction(shares, 1_000_000))):
++        raise FeeEvidenceError('FEE_V3_MATCHED_TAKER_AMOUNTS_UNPROVEN')
++    policy['evidenceRef'].append('observed-polymarket-exchange-v3-matched-taker:sha256:' + source['evidenceRef'])

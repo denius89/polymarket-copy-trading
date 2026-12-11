@@ -1,0 +1,242 @@
+diff --git a/apps/api/src/activity-live/dedicated-sidecar.ts b/apps/api/src/activity-live/dedicated-sidecar.ts
+index 71ad796..5c02c99 100644
+--- a/apps/api/src/activity-live/dedicated-sidecar.ts
++++ b/apps/api/src/activity-live/dedicated-sidecar.ts
+@@ -2,12 +2,13 @@ import {performance} from 'node:perf_hooks';
+ import type {Pool, PoolClient, QueryConfig, QueryResult} from 'pg';
+ import {StorageRecordUnavailable, StorageUnavailable} from '../storage/transaction.ts';
+ import {InputError, exactObject} from '../http/input.ts';
++import type {ActivityRequest} from './reader.ts';
+
+ /** Accept only the owner and session already verified by source Auth.
+  * The dedicated connection must use the peer-only reader role.
+  */
+ export async function readDedicatedRecent(
+-  pool: Pick<Pool,'connect'>, ownerId: string, sessionId: string, started: number,
++  pool: Pick<Pool,'connect'>, ownerId: string, sessionId: string, started: number, archive?: ActivityRequest,
+ ): Promise<unknown> {
+   const remaining=()=>{
+     const ms=Math.floor(started+5000-performance.now());
+@@ -30,7 +31,10 @@ export async function readDedicatedRecent(
+       };
+       await query('BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
+       await query("SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$1,true)",[String(remaining())]);
+-      const {rows}=await query('SELECT polygon_pair_activity.read_confirmed($1::uuid,$2::uuid) AS reply',[ownerId,sessionId]);
++      const {rows}=archive
++        ? await query('SELECT polygon_pair_activity.read_archive($1::uuid,$2::uuid,$3::text,$4::integer) AS reply',
++          [ownerId,sessionId,archive.afterSequence,String(archive.limit)])
++        : await query('SELECT polygon_pair_activity.read_confirmed($1::uuid,$2::uuid) AS reply',[ownerId,sessionId]);
+       if(rows.length!==1||!rows[0].reply)throw new StorageRecordUnavailable();
+       const result:unknown=rows[0].reply;
+       await query('COMMIT');
+@@ -45,6 +49,7 @@ export async function readDedicatedRecent(
+       let refusal:Record<string,unknown>;
+       try{refusal=exactObject(result,['http','reason']);}catch{throw new StorageRecordUnavailable();}
+       if(refusal.http===404&&refusal.reason==='RESOURCE_NOT_FOUND')throw new InputError(404,'RESOURCE_NOT_FOUND');
++      if(archive&&refusal.http===400&&refusal.reason==='INVALID_REQUEST')throw new InputError();
+       throw new StorageRecordUnavailable();
+     }
+     return result;
+diff --git a/apps/api/src/activity-live/reader.ts b/apps/api/src/activity-live/reader.ts
+index 9455a25..9f9b513 100644
+--- a/apps/api/src/activity-live/reader.ts
++++ b/apps/api/src/activity-live/reader.ts
+@@ -59,15 +59,19 @@ function decodeActivity(value:unknown,request:ActivityRequest,buy:boolean):Recor
+     }else if(!timestamp(o.armedAt)||Date.parse(o.armedAt as string)<Date.parse(summary.startedAt))bad();
+     if(o.lastObservedAt!==null&&(!timestamp(o.lastObservedAt)||!timestamp(o.armedAt)||Date.parse(o.lastObservedAt as string)<Date.parse(o.armedAt as string)))bad();
+     const p=exactObject(r.page,['afterSequence','nextAfterSequence','highWatermark','hasMore']);
+-    if(!uint(p.afterSequence)||!uint(p.nextAfterSequence)||!uint(p.highWatermark)||p.afterSequence!==request.afterSequence||typeof p.hasMore!=='boolean')bad();
++    if(!uint(p.afterSequence)||!uint(p.nextAfterSequence)||!uint(p.highWatermark)||typeof p.hasMore!=='boolean')bad();
+     const after=BigInt(p.afterSequence as string),high=BigInt(p.highWatermark as string);
++    if(request.afterSequence==='latest'){
++      const limit=BigInt(request.limit);
++      if(after!==(high>limit?high-limit:0n))bad();
++    }else if(p.afterSequence!==request.afterSequence)bad();
+     if(binding===null&&(o.status!=='not_armed'||o.armedAt!==null||o.lastObservedAt!==null||high!==0n||after!==0n))bad();
+     if(high<after||!Array.isArray(r.items)||r.items.length>request.limit)bad();
+-    const items=r.items as unknown[];
++    const items=(r.items as unknown[]).slice();
+     const expected=high-after<BigInt(request.limit)?high-after:BigInt(request.limit);
+     if(BigInt(items.length)!==expected||(o.status==='not_armed'&&high!==0n))bad();
+     let next=after;const ids=new Set();
+-    for(const item of items){
++    for(const [index,item] of items.entries()){
+       const i=exactObject(item,['activityId','sequence','source','trade','decision']);
+       if(!uuid(i.activityId)||ids.has(i.activityId)||!uint(i.sequence)||BigInt(i.sequence)!==++next)bad();ids.add(i.activityId);
+       const s=exactObject(i.source,['venueCode','externalTraderId','transactionHash','identityStatus','sourceOccurredAt','receivedAt','recordHash']);
+@@ -82,8 +86,15 @@ function decodeActivity(value:unknown,request:ActivityRequest,buy:boolean):Recor
+       if(!unbound&&!bound)bad();
+       const d=exactObject(i.decision,['status','reasonCode','detailCode','decidedAt','policyVersion','copy']);
+       if(buy&&d.status!=='skipped'){
+-        if(t.side!=='BUY'||!bound)bad();
+-        decodeCopyDecision(d,session,received);
++        if(t.side!=='BUY')bad();
++        if(unbound){
++          const pair=request.sessionId==='2d3c94e5-31f0-42fb-a93e-0b822f602cc1'||
++            request.sessionId==='a43fb6ea-3855-4dc2-a43e-dfabad9887f1';
++          if(!pair||d.status!=='pending'||d.copy!==null)bad();
++          const display={...d,copy:{kind:'pending',intentId:null,reservedCash:null,reservedNotional:null,admittedAt:null}};
++          decodeCopyDecision(display,session,received);
++          items[index]={...i,decision:display};
++        }else decodeCopyDecision(d,session,received);
+       }else if(d.status!=='skipped'||d.reasonCode!=='context_invalid'||!['not_buy', 'before_personal_activation', 'copy_decision_unavailable', 'signal_expired', 'market_binding_unavailable', 'market_unavailable', 'market_resolved', 'book_unavailable', 'book_stale', 'clock_unproven', 'profile_unavailable', 'fee_profile_unavailable', 'invalid_book', 'insufficient_liquidity', 'below_minimum', 'precision_unavailable', 'insufficient_funds', 'position_limit_exceeded', 'daily_limit_exceeded', 'source_unavailable', 'one_buy_scope_complete'].includes(d.detailCode as string)||
+         d.policyVersion!=='paper-bound-skip-v1'||d.copy!==null||!timestamp(d.decidedAt)||Date.parse(d.decidedAt as string)<received)bad();
+     }
+diff --git a/apps/api/src/http/handler.ts b/apps/api/src/http/handler.ts
+index b2a16b8..b96656e 100644
+--- a/apps/api/src/http/handler.ts
++++ b/apps/api/src/http/handler.ts
+@@ -2,7 +2,7 @@ import {parseResolveRequest,BoundaryError} from '../real-demo/resolve.mjs';
+ import { randomUUID } from 'node:crypto';
+ import { performance } from 'node:perf_hooks';
+ import type { IncomingMessage, ServerResponse } from 'node:http';
+-import { InputError, parseCommandJson, parseQuery, uuid } from './input.ts';
++import { InputError, positiveVersion, parseCommandJson, parseQuery, uuid } from './input.ts';
+ import { selectedUserProof } from './user-proof.ts';
+ import { parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+ import {parseCompleteEmptyRequest} from '../completion/contracts.ts';
+@@ -20,7 +20,7 @@ function header(req:IncomingMessage,name:string):string|undefined {
+   if(values.length>1)throw new InputError();return values[0];
+ }
+ function pathId(value:string):string {if(!uuid(value))throw new InputError();return value;}
+-function route(method:string,path:string,query:string,body:Uint8Array):PaperOperation {
++function route(method:string,path:string,query:string,body:Uint8Array,dedicatedArchive=false):PaperOperation {
+   if(method==='GET'){
+     if(body.length)throw new InputError();
+     if(path==='/api/demo/traders/discover') {
+@@ -41,7 +41,14 @@ function route(method:string,path:string,query:string,body:Uint8Array):PaperOper
+       return {kind:'dedicated-recent-activity',sessionId:dedicatedActivitySession(recent[1])};
+     }
+     const activity=/^\/api\/sessions\/([^/]+)\/activity$/.exec(path);
+-    if(activity)return {kind:'activity-live',request:parseActivityQuery(activity[1],query)};
++    if(activity){
++      if(!dedicatedArchive)return {kind:'activity-live',request:parseActivityQuery(activity[1],query)};
++      const sessionId=dedicatedActivitySession(activity[1]);
++      const {afterSequence,limit}=parseQuery(query,['requestSchemaVersion','afterSequence','limit']);
++      if((afterSequence!=='latest'&&afterSequence!=='0'&&!positiveVersion(afterSequence))
++        ||!/^(?:[1-9]|[1-4][0-9]|50)$/.test(limit))throw new InputError();
++      return {kind:'dedicated-archive',request:{sessionId,afterSequence,limit:Number(limit)}};
++    }
+     const completion=/^\/api\/session-completions\/([^/]+)$/.exec(path);
+     if(completion){parseQuery(query,['requestSchemaVersion']);return {kind:'completion-result',clientCommandId:pathId(completion[1])};}
+     const command=/^\/api\/commands\/([^/]+)$/.exec(path);
+@@ -87,7 +94,7 @@ async function readBody(req:IncomingMessage,started:number):Promise<Uint8Array>
+ }
+
+ /** Internal listener only. The existing HTTPS launcher owns TLS and exposes a strict route allowlist. */
+-export function paperHandler(config:{origin:string;service:Pick<PaperService,'execute'>;readCredentialKey:()=>Uint8Array;ingress?:Ingress}) {
++export function paperHandler(config:{origin:string;service:Pick<PaperService,'execute'>;readCredentialKey:()=>Uint8Array;ingress?:Ingress;dedicatedArchive?:boolean}) {
+   const origin=new URL(config.origin);
+   if(origin.protocol!=='https:'||origin.origin!==config.origin)throw new Error('A canonical HTTPS origin is required');
+   return async(req:IncomingMessage,res:ServerResponse)=>{
+@@ -104,7 +111,7 @@ export function paperHandler(config:{origin:string;service:Pick<PaperService,'ex
+       }
+       correlation=header(req,'x-correlation-id');if(correlation!==undefined&&!uuid(correlation)){correlation=undefined;throw new InputError();}
+       const target=req.url??'',index=target.indexOf('?'),path=index<0?target:target.slice(0,index),query=index<0?'':target.slice(index+1);
+-      const op=route(method,path,query,bytes);
++      const op=route(method,path,query,bytes,config.dedicatedArchive);
+       if(method==='POST'||method==='PATCH'){
+         let supplied,marker,site;
+         try{supplied=header(req,'origin');marker=header(req,'x-shadow-auth-request');site=header(req,'sec-fetch-site');}
+diff --git a/apps/api/src/paper/service.ts b/apps/api/src/paper/service.ts
+index 2710970..54f9605 100644
+--- a/apps/api/src/paper/service.ts
++++ b/apps/api/src/paper/service.ts
+@@ -33,6 +33,7 @@ export interface ApiReply {status: number; body: Record<string, unknown>}
+ export type PaperOperation = CompletionOperation
+   | {kind:'identity'}
+   | {kind:'dedicated-recent-activity';sessionId:string}
++  | {kind:'dedicated-archive';request:ActivityRequest}
+   | {kind:'activity-live';request:ActivityRequest}
+   | {kind:'settlement-activity';request:ActivityRequest}
+   | {kind:'real-trader-resolve'; request:ReturnType<typeof parseResolveRequest>}
+@@ -75,15 +76,16 @@ export class PaperService {
+     let catalogVenueId:string|undefined;
+     const write=['save','validate','start'].includes(operation.kind);
+     try {
+-      if(operation.kind==='dedicated-recent-activity') {
++      if(operation.kind==='dedicated-recent-activity'||operation.kind==='dedicated-archive') {
+         if(!this.dedicatedPool)throw new InputError(404,'RESOURCE_NOT_FOUND');
+-        const {sessionId}=operation;
++        const archive=operation.kind==='dedicated-archive'?operation.request:undefined;
++        const sessionId=operation.kind==='dedicated-archive'?operation.request.sessionId:operation.sessionId;
+         const ownerId=await withPolygonTransaction(this.pool,'read',async tx=>{
+           // The dedicated paper table authorizes the exact owner/session pair.
+           return identity(await tx.call('current_identity',{auth})).user_id as string;
+         },executionStartedAt);
+-        const result=await readDedicatedRecent(this.dedicatedPool,ownerId,sessionId,executionStartedAt);
+-        return {status:200,body:decodeDedicatedRecent(result,sessionId)};
++        const result=await readDedicatedRecent(this.dedicatedPool,ownerId,sessionId,executionStartedAt,archive);
++        return {status:200,body:archive?decodeActivityBuy(result,archive):decodeDedicatedRecent(result,sessionId)};
+       }
+       if(operation.kind==='public-trader-address') {
+         // Release the connection before asking the public venue for metadata.
+diff --git a/apps/api/src/runtime.ts b/apps/api/src/runtime.ts
+index 53f2a73..324eb2d 100644
+--- a/apps/api/src/runtime.ts
++++ b/apps/api/src/runtime.ts
+@@ -75,11 +75,11 @@ export async function startPaperRuntime(configPath:string) {
+   }):undefined;
+   dedicatedPool?.on('error',()=>{});
+   const service=new PaperService({pool,cursor,calendar,startEnabled:c.startEnabled, ...(dedicatedPool?{dedicatedPool}:{})});
+-  const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress});
++  const handler=paperHandler({origin:c.origin,service,readCredentialKey,ingress,dedicatedArchive:dedicated});
+   const activityPaths=new Set(["/api/sessions/2d3c94e5-31f0-42fb-a93e-0b822f602cc1/activity", "/api/sessions/a43fb6ea-3855-4dc2-a43e-dfabad9887f1/activity"]);
+   const recentPaths=new Set(Array.from(activityPaths,path=>path+'/recent-confirmed'));
++  const allowed=dedicated?new Set([...recentPaths,...activityPaths]):activityPaths;
+   const server=createServer((req,res)=>{
+-    const allowed=dedicated?recentPaths:activityPaths;
+     if(req.method!=='GET'||!allowed.has((req.url??'').split('?',1)[0])){
+       res.writeHead(404,{'Cache-Control':'no-store'});res.end();return;
+     }
+diff --git a/gateway_handler.py b/gateway_handler.py
+index ff04e96..3022a94 100644
+--- a/gateway_handler.py
++++ b/gateway_handler.py
+@@ -82,7 +82,7 @@ class GatewayServerMixin:
+         return super().process_request(request, client_address)
+
+
+-def paper_gateway_handler(base, app, upstream, activity_upstream=None):
++def paper_gateway_handler(base, app, upstream, activity_upstream=None, archive_paths=()):
+     """Call only when the reviewed profile explicitly enables paper.
+
+     `base` is polygon_handler(app, origin) including the existing SPA overlay.
+@@ -168,7 +168,7 @@ def paper_gateway_handler(base, app, upstream, activity_upstream=None):
+                     # Includes unchanged Auth/static and their existing validation.
+                     return super().dispatch()
+                 selected_upstream = upstream
+-                if target.path.endswith('/activity/recent-confirmed'):
++                if target.path.endswith('/activity/recent-confirmed') or target.path in archive_paths:
+                     if activity_upstream is None:
+                         return self.gateway_reply(404, gateway_error('RESOURCE_NOT_FOUND', auth=True))
+                     selected_upstream = activity_upstream
+diff --git a/gateway_serve.py b/gateway_serve.py
+index 57b03f8..0404448 100644
+--- a/gateway_serve.py
++++ b/gateway_serve.py
+@@ -53,15 +53,20 @@ def serve():
+                 or (values['upstreamHost'], values['upstreamPort']) == (config['upstreamHost'], config['upstreamPort'])):
+             raise SystemExit('independent activity upstream required')
+         activity = build_upstream(values)
++    pair_paths = (
++        '/api/sessions/2d3c94e5-31f0-42fb-a93e-0b822f602cc1/activity',
++        '/api/sessions/a43fb6ea-3855-4dc2-a43e-dfabad9887f1/activity',
++    )
+     class PairUpstream(PaperUpstream):
+         def exchange(self, method, target, body, public_headers, deadline_ns, *, identity=False):
+-            if method == 'GET' and target.split('?',1)[0] in ('/api/sessions/2d3c94e5-31f0-42fb-a93e-0b822f602cc1/activity', '/api/sessions/a43fb6ea-3855-4dc2-a43e-dfabad9887f1/activity'):
++            if method == 'GET' and target.split('?',1)[0] in pair_paths:
+                 return pair_upstream.exchange(method,target,body,public_headers,deadline_ns,identity=identity)
+             return super().exchange(method,target,body,public_headers,deadline_ns,identity=identity)
+
+-    pair_upstream = build_upstream(config | {'upstreamPort':18106})
+-    paths_upstream = build_upstream(config, PairUpstream)
+-    Parent = paper_gateway_handler(baseline.polygon_handler(app, origin), app, paths_upstream, activity)
++    pair_upstream = None if preview else build_upstream(config | {'upstreamPort':18106})
++    paths_upstream = build_upstream(config, PaperUpstream if preview else PairUpstream)
++    Parent = paper_gateway_handler(baseline.polygon_handler(app, origin), app, paths_upstream, activity,
++                                   archive_paths=pair_paths if preview else ())
+     class Handler(Parent):
+         def do_POST(self):
+             if self.path.split('?',1)[0] not in ('/api/auth/request', '/api/auth/verify', '/api/auth/totp/verify', '/api/auth/logout', '/api/auth/contexts', '/api/auth/logout-contexts'):

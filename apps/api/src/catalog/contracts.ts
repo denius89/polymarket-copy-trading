@@ -12,7 +12,7 @@ export interface Trader {
   displayName: string;
   traderRevisionId: string;
   traderRevision: string;
-  dataOrigin: 'synthetic';
+  dataOrigin: 'synthetic' | 'public_api';
   sourceRef: string;
   observedAt: string;
   revisionCreatedAt: string;
@@ -23,6 +23,7 @@ export interface Trader {
   startAvailability: Availability;
 }
 export interface ListRequest { venueCode: VenueCode; limit: number; cursor?: string }
+export interface AddressRequest { venueCode: VenueCode; address: string }
 export interface CardRequest { venueCode: VenueCode; traderId: string }
 export interface CatalogPage { venueCode: VenueCode; items: Trader[]; nextCursor: string | null }
 
@@ -85,6 +86,13 @@ export function parseListRequest(rawQuery: string, bodyBytes = 0): ListRequest {
   if (token !== undefined && !cursor(token)) return invalid();
   return {venueCode: code, limit: rawLimit === undefined ? 20 : Number(rawLimit), ...(token === undefined ? {} : {cursor: token})};
 }
+export function parseAddressRequest(rawQuery: string): AddressRequest {
+  const values = query(rawQuery, ['requestSchemaVersion', 'venueCode', 'address'], 0);
+  const code = values.get('venueCode');
+  const address = values.get('address');
+  if (!venue(code) || !address || !/^0x[0-9a-f]{40}$/i.test(address)) return invalid();
+  return {venueCode: code, address: address.toLowerCase()};
+}
 export function parseCardRequest(venueCode: string, traderId: string, rawQuery: string, bodyBytes = 0): CardRequest {
   query(rawQuery, ['requestSchemaVersion'], bodyBytes);
   if (!venue(venueCode) || !uuid(traderId)) return invalid();
@@ -103,7 +111,8 @@ export function decodeTrader(value: unknown, expectedVenue: VenueCode): Trader {
     'catalogVersionAtCreation','catalogVersion','traderControlVersion','paperControlVersion','startAvailability'];
   const v = object(value, keys);
   if (!['traderId','venueId','catalogSourceId','traderRevisionId'].every(k => uuid(v[k])) ||
-      v.venueCode !== expectedVenue || !venue(v.venueCode) || v.dataOrigin !== 'synthetic' ||
+      v.venueCode !== expectedVenue || !venue(v.venueCode) || (v.dataOrigin !== 'synthetic' && v.dataOrigin !== 'public_api') ||
+      (v.dataOrigin === 'public_api' && !/^0x[0-9a-f]{40}$/.test(String(v.externalTraderId))) ||
       !['externalTraderId','displayName','sourceRef'].every(k => text(v[k])) ||
       !['traderRevision','catalogVersionAtCreation','catalogVersion','traderControlVersion','paperControlVersion'].every(k => positiveVersion(v[k])) ||
       !timestamp(v.observedAt) || !timestamp(v.revisionCreatedAt)) return corrupt();

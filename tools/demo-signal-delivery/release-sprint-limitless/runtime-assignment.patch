@@ -1,0 +1,45 @@
+--- a/profile-entry.py
++++ b/profile-entry.py
+@@ -76,9 +76,32 @@
+     return anchor
+
+
++def assigned_writer(policy, profile):
++    configured = policy["writerServices"].get(profile["writerRole"])
++    if configured is not None:
++        return configured
++    if profile["venue"] != "limitless" or "activationDirectory" not in policy:
++        raise ValueError("The closed writer has no installed runtime assignment")
++    directory = Path(policy["activationDirectory"])
++    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
++        raise ValueError("Expected an exact closed activation directory")
++    for parent in (directory, *directory.parents):
++        info = parent.stat()
++        if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
++            raise ValueError("The closed activation directory must be operator-managed")
++    assignment = read_operator(directory / (profile["requestId"] + ".json"))
++    if (set(assignment) != {"requestId","sessionId","runId","activatedAt","writerServices"}
++            or any(assignment[key] != profile[key] for key in ("requestId","sessionId","runId"))
++            or set(assignment["writerServices"]) != {profile["writerRole"]}):
++        raise ValueError("The closed assignment differs from the leased C06 profile")
++    return assignment["writerServices"][profile["writerRole"]]
++
++
+ def connection_policy(policy, profile, require_prepared_anchor=False):
+     expected={"venue","runId","serverAddress","pgServiceFile","writerServices","seconds"}
+-    if set(policy) != expected or (policy["venue"],policy["runId"]) != (profile["venue"],profile["runId"]):
++    allowed = expected | {"activationDirectory"} if profile["venue"] == "limitless" else expected
++    if (not expected <= set(policy) <= allowed
++            or (policy["venue"],policy["runId"]) != (profile["venue"],profile["runId"])):
+         raise ValueError("Runtime belongs to another venue or release")
+     address=IPv4Address(policy["serverAddress"])
+     if not address.is_private:
+@@ -90,7 +113,7 @@
+     if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0,os.getuid()} or info.st_mode & 0o077:
+         raise ValueError("The service profile must be private")
+     os.environ["PGSERVICEFILE"]=str(service_file)
+-    scoped=policy["writerServices"][profile["writerRole"]]
++    scoped=assigned_writer(policy, profile)
+     fields={"writer","issuer"} if profile["venue"]=="polymarket" else {
+         "writer","discoveryBlock","allowNo","checkpointFile"
+     }

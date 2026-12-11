@@ -1,0 +1,117 @@
+{
+  "statePlan": "rational",
+  "originalArithmeticAudit": {
+    "accounts": 1000,
+    "snapshots": 4834
+  },
+  "profileFunctions": false,
+  "comparedStockSnapshots": 4834,
+  "subsequentInvalidChangeRejected": true,
+  "mode": "ladder",
+  "fullGraphAuditCount": 1000,
+  "twoMarkets": true,
+  "interruptedReservationRolledBack": true,
+  "seedHeadMs": 410,
+  "lateBookCommits": 0,
+  "commitBudgetMs": 25,
+  "profile": "retained-native-financial-core",
+  "server_version": "17.12",
+  "order": "least-served",
+  "cpu": "Apple M3",
+  "logicalCpus": 8,
+  "memoryBytes": 8589934592,
+  "writers": 8,
+  "databases": 8,
+  "maxPredicateLocks": 64,
+  "bookLifetimeMs": 2000,
+  "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+  "definitions": {
+    "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+    "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+    "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+    "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+    "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+    "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+    "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+  },
+  "cohorts": [
+    {
+      "subscribers": 1000,
+      "waves": [
+        {
+          "number": 1,
+          "purchased": 1000,
+          "financialP95Ms": {
+            "reserveMs": 6.332,
+            "settleMs": 7.422,
+            "constraintsMs": 8.843,
+            "commitMs": 1.154
+          },
+          "certifiedTailCount": 1000,
+          "within30s": 1000,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 0,
+          "expiredBeforeTransaction": 0,
+          "commitP95Ms": 1850,
+          "lastCommitMs": 1948,
+          "audit": {
+            "purchases": 1000,
+            "cashDebits": 1000,
+            "totalDebitedUsd": 10000,
+            "freeUsd": 190000,
+            "repeatOwners": 0,
+            "distribution": {
+              "1": 1000
+            }
+          }
+        },
+        {
+          "number": 2,
+          "purchased": 917,
+          "financialP95Ms": {
+            "reserveMs": 7.189,
+            "settleMs": 7.357,
+            "constraintsMs": 9.338,
+            "commitMs": 1.496
+          },
+          "certifiedTailCount": 917,
+          "within30s": 917,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 7,
+          "expiredBeforeTransaction": 76,
+          "commitP95Ms": 1892,
+          "lastCommitMs": 1975,
+          "audit": {
+            "purchases": 1917,
+            "cashDebits": 1917,
+            "totalDebitedUsd": 19170,
+            "freeUsd": 180830,
+            "repeatOwners": 917,
+            "distribution": {
+              "1": 83,
+              "2": 917
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "final": {
+    "purchases": 1917,
+    "cashDebits": 1917,
+    "totalDebitedUsd": 19170,
+    "freeUsd": 180830,
+    "repeatOwners": 917,
+    "distribution": {
+      "1": 83,
+      "2": 917
+    }
+  },
+  "replayedAfterServerRestart": 1917
+}

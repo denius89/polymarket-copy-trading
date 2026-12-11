@@ -70,3 +70,29 @@ test('lost COMMIT and unknown driver exception remain technical503 without succe
     if(fail==='commitFails'){assert.ok(!f.queries.includes('ROLLBACK'));assert.deepEqual(f.releases,[true]);}
   }
 });
+
+test('address uses the visible catalog card and public discovery cannot grant demo admission',async t=>{
+  const f=await setup();
+  const wallet='0x'+'b'.repeat(40);
+  f.raw.items[0].dataOrigin='public_api';
+  f.raw.items[0].externalTraderId=wallet;
+  const fetch=t.mock.method(globalThis,'fetch',async url=>{
+    assert.equal(f.queries.at(-1),'COMMIT');
+    if(url.hostname==='gamma-api.polymarket.com'){
+      const input=url.searchParams.get('address');
+      return Response.json({proxyWallet:input.endsWith('c')?wallet:input,pseudonym:'Public alias'});
+    }
+    return Response.json({data:[]});
+  });
+  const lookup=address=>f.service.execute(proof,{kind:'catalog-address',request:{venueCode:'polymarket',address}});
+  const direct=await lookup(wallet);
+  assert.equal(direct.body.trader.traderId,f.raw.items[0].traderId);
+  assert.equal(fetch.mock.callCount(),0);
+  const alias=await lookup('0x'+'c'.repeat(40));
+  assert.equal(alias.body.trader.traderId,direct.body.trader.traderId);
+  assert.equal(alias.body.profile,null);
+  const publicOnly=await lookup('0x'+'d'.repeat(40));
+  assert.equal(publicOnly.body.trader,null);
+  assert.equal(publicOnly.body.profile.displayName,'Public alias');
+  assert.equal(fetch.mock.callCount(),4);
+});

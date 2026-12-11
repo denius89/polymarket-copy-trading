@@ -1,0 +1,66 @@
+--- a/profile-entry.py
++++ b/profile-entry.py
+@@ -191,7 +191,7 @@
+
+
+ def limitless(profile, address, scoped, amount, seconds, check, anchor, *,
+-              persistent=False, fresh=False, finalize_deadline=None):
++              persistent=False, fresh=False, finalize_deadline=None, prepare_checkpoint=False):
+     from book_engine import q
+     from closed_limitless_checkpoint import Checkpoint
+     from personal_limitless_worker import PersonalLimitless, PersonalScope, finalize_buys, run_limitless
+@@ -239,7 +239,7 @@
+         raise ValueError("Limitless assignment differs from the financial profile")
+     waiting,stop=Event(),Event()
+     adapter=PersonalLimitless(scope,db,waiting)
+-    if not isolated_checkpoint and adapter.pending():
++    if not prepare_checkpoint and not isolated_checkpoint and adapter.pending():
+         waiting.set()
+     for signum in (signal.SIGINT,signal.SIGTERM):
+         signal.signal(signum,lambda *_:stop.set())
+@@ -289,6 +289,16 @@
+     progress=Checkpoint(checkpoint_path,checkpoint_identity,cursor,checkpoint_witness,report,
+                         activation_anchor=None if anchor is None else (anchor["hash"], started.timestamp()))
+     with progress.lock():
++        if prepare_checkpoint:
++            if anchor is None or persistent or fresh or finalize_pending:
++                raise ValueError("Preparing a checkpoint requires the dedicated approved Base anchor")
++            # Verify even a saved checkpoint; preserve its bytes on retries and in --check.
++            # The stock verifier enforces both witnesses, anchor hash, and activation time.
++            exists = checkpoint_path.is_file()
++            height = progress.resume(persist_seed=not check and not exists)
++            report({"stage": "limitless-checkpoint-prepared", "scannedThrough": height,
++                    "status": "verified" if check else "prepared"})
++            return 0
+         if isolated_checkpoint and not checkpoint_path.is_file():
+             raise ValueError("Isolated Limitless mode requires a saved checkpoint")
+         for attempt in range(4):
+@@ -343,6 +353,7 @@
+     modes.add_argument("--persistent-limitless",action="store_true")
+     modes.add_argument("--fresh-limitless",action="store_true")
+     modes.add_argument("--finalize-pending-limitless",action="store_true")
++    modes.add_argument("--prepare-limitless-checkpoint",action="store_true")
+     args=parser.parse_args()
+     script=Path(__file__).resolve()
+     profile=read_operator(args.profile)
+@@ -351,9 +362,9 @@
+     maximum=policy["seconds"]
+     if type(maximum) is not int or not 15<=maximum<=21600:
+         raise ValueError("Expected a bounded closed runtime window")
+-    bounded_limitless = args.fresh_limitless or args.finalize_pending_limitless
++    bounded_limitless = args.fresh_limitless or args.finalize_pending_limitless or args.prepare_limitless_checkpoint
+     if bounded_limitless and (profile["venue"]!="limitless" or maximum>1800):
+-        parser.error("Fresh and finality-only modes require a closed Limitless policy of at most 1800 seconds")
++        parser.error("The selected Limitless mode requires a closed policy of at most 1800 seconds")
+     remaining=int((expires-datetime.now(timezone.utc)).total_seconds())
+     if args.persistent_limitless:
+         if profile["venue"]!="limitless":
+@@ -369,7 +380,7 @@
+         return polymarket(profile,address,scoped,amount,remaining,args.check,anchor)
+     return limitless(profile,address,scoped,amount,remaining,args.check,anchor,
+                      persistent=args.persistent_limitless,fresh=args.fresh_limitless,
+-                     finalize_deadline=finalize_deadline)
++                     finalize_deadline=finalize_deadline,prepare_checkpoint=args.prepare_limitless_checkpoint)
+
+
+ if __name__=="__main__":

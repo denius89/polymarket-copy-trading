@@ -3,7 +3,8 @@ import { performance } from 'node:perf_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { InputError, parseCommandJson, parseQuery, uuid } from './input.ts';
 import { selectedUserProof } from './user-proof.ts';
-import { parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+import { parseAddressRequest, parseCardRequest, parseListRequest, CatalogError } from '../catalog/contracts.ts';
+import {parseActivityQuery} from '../activity-live/reader.ts';
 import { apiError } from '../paper/service.ts';
 import type { PaperService, PaperOperation, ApiReply } from '../paper/service.ts';
 import { c04Request, c05Request, c06Request } from '../paper/requests.ts';
@@ -16,10 +17,13 @@ function header(req:IncomingMessage,name:string):string|undefined {
   if(values.length>1)throw new InputError();return values[0];
 }
 function pathId(value:string):string {if(!uuid(value))throw new InputError();return value;}
-function route(method:string,path:string,query:string,body:Uint8Array):PaperOperation {
+function route(method:string,path:string,query:string,body:Uint8Array,allowRoutedLatest=false):PaperOperation {
   if(method==='GET'){
     if(body.length)throw new InputError();
-    if(path==='/api/traders')return {kind:'catalog-list',request:parseListRequest(query)};
+    if(path==='/api/traders'){
+      if(new URLSearchParams(query).has('address'))return {kind:'catalog-address',request:parseAddressRequest(query)};
+      return {kind:'catalog-list',request:parseListRequest(query)};
+    }
     const card=/^\/api\/traders\/([^/]+)\/([^/]+)$/.exec(path);
     if(card)return {kind:'catalog-card',request:parseCardRequest(card[1],card[2],query)};
     const command=/^\/api\/commands\/([^/]+)$/.exec(path);
@@ -28,6 +32,8 @@ function route(method:string,path:string,query:string,body:Uint8Array):PaperOper
       if(q.actorRealm!=='user'||!['C04','C06'].includes(q.commandType)||!uuid(q.actorId))throw new InputError();
       return {kind:'command',clientCommandId:pathId(command[1]),commandType:q.commandType as 'C04'|'C06',actorRealm:'user',actorId:q.actorId};
     }
+    const activity=/^\/api\/sessions\/([^/]+)\/activity$/.exec(path);
+    if(activity)return {kind:'activity-live',request:parseActivityQuery(activity[1],query,allowRoutedLatest)};
     parseQuery(query,['requestSchemaVersion']);
     if(path==='/__polygon__/identity')return {kind:'identity'}; // Never published by the HTTPS launcher.
     const draft=/^\/api\/demo\/drafts\/([^/]+)$/.exec(path);
@@ -63,7 +69,7 @@ async function readBody(req:IncomingMessage,started:number):Promise<Uint8Array> 
 }
 
 /** Internal listener only. The existing HTTPS launcher owns TLS and exposes a strict route allowlist. */
-export function paperHandler(config:{origin:string;service:Pick<PaperService,'execute'>;readCredentialKey:()=>Uint8Array;ingress?:Ingress}) {
+export function paperHandler(config:{origin:string;service:Pick<PaperService,'execute'>;readCredentialKey:()=>Uint8Array;ingress?:Ingress;allowRoutedLatest?:boolean}) {
   const origin=new URL(config.origin);
   if(origin.protocol!=='https:'||origin.origin!==config.origin)throw new Error('A canonical HTTPS origin is required');
   return async(req:IncomingMessage,res:ServerResponse)=>{
@@ -80,7 +86,7 @@ export function paperHandler(config:{origin:string;service:Pick<PaperService,'ex
       }
       correlation=header(req,'x-correlation-id');if(correlation!==undefined&&!uuid(correlation)){correlation=undefined;throw new InputError();}
       const target=req.url??'',index=target.indexOf('?'),path=index<0?target:target.slice(0,index),query=index<0?'':target.slice(index+1);
-      const op=route(method,path,query,bytes);
+      const op=route(method,path,query,bytes,config.allowRoutedLatest);
       if(method==='POST'||method==='PATCH'){
         let supplied,marker,site;
         try{supplied=header(req,'origin');marker=header(req,'x-shadow-auth-request');site=header(req,'sec-fetch-site');}

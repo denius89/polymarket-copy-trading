@@ -1,0 +1,68 @@
+--- a/tools/demo-signal-delivery/polygon-retained-portfolio-load.mjs
++++ b/tools/demo-signal-delivery/polygon-retained-portfolio-load.mjs
+@@ -16,7 +16,7 @@
+ const sustained = mode === 'sustained';
+ const databases = Number(databasesText);
+ const nativeRational = ['rational','bound'].includes(statePlan);
+-const singleCall = statePlan === 'atomic';
++const singleCall = statePlan === 'atomic' || (statePlan === 'rational' && process.env.CCT_PM_SINGLE_ROUNDTRIP === '1');
+ const sealedTail = ['sealed','atomic','rational','bound'].includes(statePlan);
+ const flushGraph = ['flushed','grouped','sealed','atomic','rational','bound'].includes(statePlan);
+ const sizes = ladder.split(',').map(Number);
+@@ -94,6 +94,7 @@
+     const settle = {commandId:settleCommand,intentId:request.intentId,expectedVersion:String(version+1),
+         confirmationId:randomUUID(),evidenceRef:request.evidenceRef,fills:[{fillId:randomUUID(),
+             price:book.quote.price,quantityGross:book.quote.quantity,quantityFee:rational(0),cashFee:book.quote.cashFee}]};
++    const transactionStart=performance.now();
+     await writer.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+     try {
+         let timed = performance.now();
+@@ -105,7 +106,7 @@
+             await writer.query('COMMIT');
+             account.history.push({settle:result.request,receipt:result.receipt,conditionId,tokenId});
+             return {reserveMs:result.reserveMs,settleMs:result.settleMs,constraintsMs:result.constraintsMs,
+-                usedTail:result.usedTail,commitMs:performance.now()-commitStarted};
++                usedTail:result.usedTail,commitMs:performance.now()-commitStarted, totalTransactionMs:performance.now()-transactionStart};
+         }
+         if (sealedTail) {
+             const {rows:[begun]} = await writer.query(
+@@ -144,7 +145,7 @@
+         timed = performance.now();
+         await writer.query('COMMIT');
+         account.history.push({settle,receipt,conditionId,tokenId});
+-        return {reserveMs,settleMs,constraintsMs,usedTail,commitMs:performance.now()-timed};
++        return {reserveMs,settleMs,constraintsMs,usedTail,commitMs:performance.now()-timed,totalTransactionMs:performance.now()-transactionStart};
+     } catch (error) {
+         await writer.query('ROLLBACK');
+         if (singleCall && error.code === 'P0001' && error.message === 'Replay order book expired') return null;
+@@ -239,10 +240,11 @@
+             const account = assignment.planned[assignment.next++];
+             for (;;) {
+                 try {
++                    const queueWaitMs=performance.now()-before;
+                     const committed = await purchase(writer, account, number, observation, expiry);
+                     if (committed) {
+                         latencies.push(performance.now() - before);
+-                        financialStages.push(committed);
++                        financialStages.push({...committed,queueWaitMs});
+                         if (Date.now() >= expiry.getTime()) lateBookCommits++;
+                     } else {
+                         rolledBack++;
+@@ -266,7 +268,7 @@
+     latencies.sort((left, right) => left - right);
+     const p95 = latencies[Math.ceil(latencies.length*.95)-1];
+     const financialP95Ms = {};
+-    for (const stage of ['reserveMs','settleMs','constraintsMs','commitMs']) {
++    for (const stage of ['reserveMs','settleMs','constraintsMs','commitMs','totalTransactionMs','queueWaitMs']) {
+         const timings = financialStages.map(entry => entry[stage]).sort((a,b) => a-b);
+         financialP95Ms[stage] = timings.length
+             ? Number(timings[Math.ceil(.95*timings.length)-1].toFixed(3)) : null;
+@@ -568,7 +570,7 @@
+     const lateBookCommits = cohortReports.reduce((count,group) =>
+         count + group.waves.reduce((subtotal,result) => subtotal + result.lateBookCommits,0),0);
+     if (lateBookCommits > 0) process.exitCode = 1;
+-    console.log(JSON.stringify({statePlan,originalArithmeticAudit,profileFunctions,comparedStockSnapshots,subsequentInvalidChangeRejected,mode,sustainedElapsedMs,
++    console.log(JSON.stringify({statePlan,singleCall,originalArithmeticAudit,profileFunctions,comparedStockSnapshots,subsequentInvalidChangeRejected,mode,sustainedElapsedMs,
+         fullGraphAuditCount,twoMarkets,interruptedReservationRolledBack,seedHeadMs:Math.round(seedHeadMs),lateBookCommits,commitBudgetMs,frozenTailTimings,profile:'retained-native-financial-core',server_version,order,
+         cpu:cpus()[0].model,logicalCpus:cpus().length,memoryBytes:totalmem(),writers,databases,maxPredicateLocks:Number(max_pred_locks_per_transaction),bookLifetimeMs:2000,
+         bookDigest:readQuote,definitions,cohorts:cohortReports,final,replayedAfterServerRestart:replays},null,2));

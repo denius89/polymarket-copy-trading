@@ -1,0 +1,239 @@
+{
+  "postgres": "17.11",
+  "bookMaxAgeMs": 2000,
+  "engine": "native PostgreSQL on isolated Oracle",
+  "runs": [
+    {
+      "writers": 1,
+      "cohorts": [
+        {
+          "subscribers": 100,
+          "waves": [
+            {
+              "purchased": 100,
+              "commitP95Ms": 1833,
+              "serializationExhausted": 0,
+              "serializationRetries": 0,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 86,
+              "commitP95Ms": 1872,
+              "serializationExhausted": 0,
+              "serializationRetries": 0,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 1,
+              "expiredBeforeTransaction": 13,
+              "lateBookCommits": 0
+            }
+          ]
+        },
+        {
+          "subscribers": 1000,
+          "waves": [
+            {
+              "purchased": 99,
+              "commitP95Ms": 1885,
+              "serializationExhausted": 0,
+              "serializationRetries": 0,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 1,
+              "expiredBeforeTransaction": 900,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 97,
+              "commitP95Ms": 1877,
+              "serializationExhausted": 0,
+              "serializationRetries": 0,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 1,
+              "expiredBeforeTransaction": 902,
+              "lateBookCommits": 0
+            }
+          ]
+        }
+      ],
+      "purchases": 382,
+      "cashDebits": 382,
+      "replayedAfterServerRestart": 382
+    },
+    {
+      "writers": 2,
+      "cohorts": [
+        {
+          "subscribers": 100,
+          "waves": [
+            {
+              "purchased": 70,
+              "commitP95Ms": 1574,
+              "serializationExhausted": 30,
+              "serializationRetries": 39,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 82,
+              "commitP95Ms": 1822,
+              "serializationExhausted": 18,
+              "serializationRetries": 40,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            }
+          ]
+        },
+        {
+          "subscribers": 1000,
+          "waves": [
+            {
+              "purchased": 115,
+              "commitP95Ms": 1795,
+              "serializationExhausted": 17,
+              "serializationRetries": 35,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 2,
+              "expiredBeforeTransaction": 866,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 138,
+              "commitP95Ms": 1751,
+              "serializationExhausted": 6,
+              "serializationRetries": 23,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 2,
+              "expiredBeforeTransaction": 854,
+              "lateBookCommits": 0
+            }
+          ]
+        }
+      ],
+      "purchases": 405,
+      "cashDebits": 405,
+      "replayedAfterServerRestart": 405
+    },
+    {
+      "writers": 4,
+      "cohorts": [
+        {
+          "subscribers": 100,
+          "waves": [
+            {
+              "purchased": 41,
+              "commitP95Ms": 1472,
+              "serializationExhausted": 59,
+              "serializationRetries": 62,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 50,
+              "commitP95Ms": 1406,
+              "serializationExhausted": 50,
+              "serializationRetries": 60,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            }
+          ]
+        },
+        {
+          "subscribers": 1000,
+          "waves": [
+            {
+              "purchased": 78,
+              "commitP95Ms": 1929,
+              "serializationExhausted": 36,
+              "serializationRetries": 56,
+              "serializationExpired": 1,
+              "expiredDuringTransaction": 3,
+              "expiredBeforeTransaction": 882,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 106,
+              "commitP95Ms": 1911,
+              "serializationExhausted": 31,
+              "serializationRetries": 54,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 4,
+              "expiredBeforeTransaction": 859,
+              "lateBookCommits": 0
+            }
+          ]
+        }
+      ],
+      "purchases": 275,
+      "cashDebits": 275,
+      "replayedAfterServerRestart": 275
+    },
+    {
+      "writers": 8,
+      "cohorts": [
+        {
+          "subscribers": 100,
+          "waves": [
+            {
+              "purchased": 27,
+              "commitP95Ms": 1862,
+              "serializationExhausted": 73,
+              "serializationRetries": 82,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 26,
+              "commitP95Ms": 1724,
+              "serializationExhausted": 74,
+              "serializationRetries": 80,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 0,
+              "expiredBeforeTransaction": 0,
+              "lateBookCommits": 0
+            }
+          ]
+        },
+        {
+          "subscribers": 1000,
+          "waves": [
+            {
+              "purchased": 57,
+              "commitP95Ms": 1815,
+              "serializationExhausted": 47,
+              "serializationRetries": 65,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 8,
+              "expiredBeforeTransaction": 888,
+              "lateBookCommits": 0
+            },
+            {
+              "purchased": 79,
+              "commitP95Ms": 1872,
+              "serializationExhausted": 38,
+              "serializationRetries": 67,
+              "serializationExpired": 0,
+              "expiredDuringTransaction": 8,
+              "expiredBeforeTransaction": 875,
+              "lateBookCommits": 0
+            }
+          ]
+        }
+      ],
+      "purchases": 189,
+      "cashDebits": 189,
+      "replayedAfterServerRestart": 189
+    }
+  ]
+}

@@ -1,0 +1,501 @@
+c7a3ebda39b6b771eca9aec73692f85c7b5c20fd55f3cbd92998342744aa27ac
+sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
+v22.23.5
+postgres (PostgreSQL) 17.11 (Debian 17.11-1.pgdg12+2)
+BEGIN_RESULT 100 base
+{
+  "statePlan": "rational",
+  "singleCall": false,
+  "originalArithmeticAudit": {
+    "accounts": 100,
+    "snapshots": 500
+  },
+  "profileFunctions": false,
+  "comparedStockSnapshots": 500,
+  "subsequentInvalidChangeRejected": true,
+  "mode": "ladder",
+  "fullGraphAuditCount": 100,
+  "twoMarkets": true,
+  "interruptedReservationRolledBack": true,
+  "seedHeadMs": 123,
+  "lateBookCommits": 0,
+  "commitBudgetMs": 25,
+  "profile": "retained-native-financial-core",
+  "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+  "order": "least-served",
+  "cpu": "Neoverse-N1",
+  "logicalCpus": 2,
+  "memoryBytes": 12503617536,
+  "writers": 8,
+  "databases": 8,
+  "maxPredicateLocks": 64,
+  "bookLifetimeMs": 2000,
+  "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+  "definitions": {
+    "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+    "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+    "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+    "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+    "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+    "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+    "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+  },
+  "cohorts": [
+    {
+      "subscribers": 100,
+      "waves": [
+        {
+          "number": 1,
+          "purchased": 100,
+          "financialP95Ms": {
+            "reserveMs": 196.396,
+            "settleMs": 104.968,
+            "constraintsMs": 142.926,
+            "commitMs": 5.343,
+            "totalTransactionMs": 467.991,
+            "queueWaitMs": 1550.906
+          },
+          "certifiedTailCount": 100,
+          "within30s": 100,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 0,
+          "expiredBeforeTransaction": 0,
+          "commitP95Ms": 1621,
+          "lastCommitMs": 1652,
+          "audit": {
+            "purchases": 100,
+            "cashDebits": 100,
+            "totalDebitedUsd": 1000,
+            "freeUsd": 19000,
+            "repeatOwners": 0,
+            "distribution": {
+              "1": 100
+            }
+          }
+        },
+        {
+          "number": 2,
+          "purchased": 100,
+          "financialP95Ms": {
+            "reserveMs": 39.844,
+            "settleMs": 36.926,
+            "constraintsMs": 54.685,
+            "commitMs": 7.004,
+            "totalTransactionMs": 144.856,
+            "queueWaitMs": 1293.155
+          },
+          "certifiedTailCount": 100,
+          "within30s": 100,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 0,
+          "expiredBeforeTransaction": 0,
+          "commitP95Ms": 1354,
+          "lastCommitMs": 1401,
+          "audit": {
+            "purchases": 200,
+            "cashDebits": 200,
+            "totalDebitedUsd": 2000,
+            "freeUsd": 18000,
+            "repeatOwners": 100,
+            "distribution": {
+              "2": 100
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "final": {
+    "purchases": 200,
+    "cashDebits": 200,
+    "totalDebitedUsd": 2000,
+    "freeUsd": 18000,
+    "repeatOwners": 100,
+    "distribution": {
+      "2": 100
+    }
+  },
+  "replayedAfterServerRestart": 200
+}
+END_RESULT 100 base
+BEGIN_RESULT 100 fused
+{
+  "statePlan": "rational",
+  "singleCall": true,
+  "originalArithmeticAudit": {
+    "accounts": 100,
+    "snapshots": 500
+  },
+  "profileFunctions": false,
+  "comparedStockSnapshots": 500,
+  "subsequentInvalidChangeRejected": true,
+  "mode": "ladder",
+  "fullGraphAuditCount": 100,
+  "twoMarkets": true,
+  "interruptedReservationRolledBack": true,
+  "seedHeadMs": 124,
+  "lateBookCommits": 0,
+  "commitBudgetMs": 25,
+  "profile": "retained-native-financial-core",
+  "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+  "order": "least-served",
+  "cpu": "Neoverse-N1",
+  "logicalCpus": 2,
+  "memoryBytes": 12503617536,
+  "writers": 8,
+  "databases": 8,
+  "maxPredicateLocks": 64,
+  "bookLifetimeMs": 2000,
+  "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+  "definitions": {
+    "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+    "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+    "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+    "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+    "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+    "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+    "polygon-portfolio-atomic-purchase.sql": "1d5e27240b1815f2d38daa62d53c88c090373a7ed3c0d14a1578a852ca2c6443",
+    "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+  },
+  "cohorts": [
+    {
+      "subscribers": 100,
+      "waves": [
+        {
+          "number": 1,
+          "purchased": 100,
+          "financialP95Ms": {
+            "reserveMs": 59.815,
+            "settleMs": 54.247,
+            "constraintsMs": 74.023,
+            "commitMs": 7.982,
+            "totalTransactionMs": 234.953,
+            "queueWaitMs": 1287.996
+          },
+          "certifiedTailCount": 100,
+          "within30s": 100,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 0,
+          "expiredBeforeTransaction": 0,
+          "commitP95Ms": 1355,
+          "lastCommitMs": 1390,
+          "audit": {
+            "purchases": 100,
+            "cashDebits": 100,
+            "totalDebitedUsd": 1000,
+            "freeUsd": 19000,
+            "repeatOwners": 0,
+            "distribution": {
+              "1": 100
+            }
+          }
+        },
+        {
+          "number": 2,
+          "purchased": 100,
+          "financialP95Ms": {
+            "reserveMs": 38.625,
+            "settleMs": 50.223,
+            "constraintsMs": 63.926,
+            "commitMs": 11.173,
+            "totalTransactionMs": 175.869,
+            "queueWaitMs": 1257.431
+          },
+          "certifiedTailCount": 100,
+          "within30s": 100,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 0,
+          "expiredBeforeTransaction": 0,
+          "commitP95Ms": 1326,
+          "lastCommitMs": 1376,
+          "audit": {
+            "purchases": 200,
+            "cashDebits": 200,
+            "totalDebitedUsd": 2000,
+            "freeUsd": 18000,
+            "repeatOwners": 100,
+            "distribution": {
+              "2": 100
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "final": {
+    "purchases": 200,
+    "cashDebits": 200,
+    "totalDebitedUsd": 2000,
+    "freeUsd": 18000,
+    "repeatOwners": 100,
+    "distribution": {
+      "2": 100
+    }
+  },
+  "replayedAfterServerRestart": 200
+}
+END_RESULT 100 fused
+BEGIN_RESULT 1000 base
+{
+  "statePlan": "rational",
+  "singleCall": false,
+  "originalArithmeticAudit": {
+    "accounts": 1000,
+    "snapshots": 1526
+  },
+  "profileFunctions": false,
+  "comparedStockSnapshots": 1526,
+  "subsequentInvalidChangeRejected": true,
+  "mode": "ladder",
+  "fullGraphAuditCount": 1000,
+  "twoMarkets": true,
+  "interruptedReservationRolledBack": true,
+  "seedHeadMs": 1131,
+  "lateBookCommits": 0,
+  "commitBudgetMs": 25,
+  "profile": "retained-native-financial-core",
+  "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+  "order": "least-served",
+  "cpu": "Neoverse-N1",
+  "logicalCpus": 2,
+  "memoryBytes": 12503617536,
+  "writers": 8,
+  "databases": 8,
+  "maxPredicateLocks": 64,
+  "bookLifetimeMs": 2000,
+  "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+  "definitions": {
+    "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+    "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+    "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+    "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+    "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+    "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+    "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+  },
+  "cohorts": [
+    {
+      "subscribers": 1000,
+      "waves": [
+        {
+          "number": 1,
+          "purchased": 124,
+          "financialP95Ms": {
+            "reserveMs": 93.055,
+            "settleMs": 64.248,
+            "constraintsMs": 97.051,
+            "commitMs": 8.416,
+            "totalTransactionMs": 214.426,
+            "queueWaitMs": 1801.135
+          },
+          "certifiedTailCount": 124,
+          "within30s": 124,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 8,
+          "expiredBeforeTransaction": 868,
+          "commitP95Ms": 1889,
+          "lastCommitMs": 1966,
+          "audit": {
+            "purchases": 124,
+            "cashDebits": 124,
+            "totalDebitedUsd": 1240,
+            "freeUsd": 198760,
+            "repeatOwners": 0,
+            "distribution": {
+              "0": 876,
+              "1": 124
+            }
+          }
+        },
+        {
+          "number": 2,
+          "purchased": 139,
+          "financialP95Ms": {
+            "reserveMs": 42.317,
+            "settleMs": 43.473,
+            "constraintsMs": 71.147,
+            "commitMs": 6.387,
+            "totalTransactionMs": 164.634,
+            "queueWaitMs": 1783.157
+          },
+          "certifiedTailCount": 139,
+          "within30s": 139,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 8,
+          "expiredBeforeTransaction": 853,
+          "commitP95Ms": 1898,
+          "lastCommitMs": 1944,
+          "audit": {
+            "purchases": 263,
+            "cashDebits": 263,
+            "totalDebitedUsd": 2630,
+            "freeUsd": 197370,
+            "repeatOwners": 0,
+            "distribution": {
+              "0": 737,
+              "1": 263
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "final": {
+    "purchases": 263,
+    "cashDebits": 263,
+    "totalDebitedUsd": 2630,
+    "freeUsd": 197370,
+    "repeatOwners": 0,
+    "distribution": {
+      "0": 737,
+      "1": 263
+    }
+  },
+  "replayedAfterServerRestart": 263
+}
+END_RESULT 1000 base
+BEGIN_RESULT 1000 fused
+{
+  "statePlan": "rational",
+  "singleCall": true,
+  "originalArithmeticAudit": {
+    "accounts": 1000,
+    "snapshots": 1608
+  },
+  "profileFunctions": false,
+  "comparedStockSnapshots": 1608,
+  "subsequentInvalidChangeRejected": true,
+  "mode": "ladder",
+  "fullGraphAuditCount": 1000,
+  "twoMarkets": true,
+  "interruptedReservationRolledBack": true,
+  "seedHeadMs": 1114,
+  "lateBookCommits": 0,
+  "commitBudgetMs": 25,
+  "profile": "retained-native-financial-core",
+  "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+  "order": "least-served",
+  "cpu": "Neoverse-N1",
+  "logicalCpus": 2,
+  "memoryBytes": 12503617536,
+  "writers": 8,
+  "databases": 8,
+  "maxPredicateLocks": 64,
+  "bookLifetimeMs": 2000,
+  "bookDigest": "46388977e5c50977431b39de502e933003a515ee25936831bf234f20a536d502",
+  "definitions": {
+    "001-core.sql": "9f7fcdbd7ea49948202bd0edd1163e5d301e7fcc461254ae23a4b19b8a561c97",
+    "002-state.sql": "b85fd5eb46b882165e75deaaa6e2d4d4332de231cd62fd6d3b87058950ba922f",
+    "003-write.sql": "203491b58ce8c2e6b01a3333a56730bb7661947ad39616b6c54bd04cb47b96de",
+    "004-integrity.sql": "b1a3194fece075b9d7f05064479ff2821c6ca52261c063cc634a21cb78980809",
+    "polygon-portfolio-cached-state.sql": "fe891bbfadc91f262fda5c5f472877832a7adfeb35202a506d0c360ce632986d",
+    "polygon-portfolio-graph-flush.sql": "afd64364c988cf146fc82851b156ecc087bfe34b113c681d9722d1524b90da4e",
+    "polygon-portfolio-native-rational.sql": "5e05a0ca5cb75f5162df4214c137a1b5ca60895145cdf05280093d9dbe2526d2",
+    "polygon-portfolio-graph-tail-research.sql": "22810caa670f65e76502a01490218e61e2fb0739b74552906465a95d1b6f7bc6",
+    "polygon-portfolio-atomic-purchase.sql": "1d5e27240b1815f2d38daa62d53c88c090373a7ed3c0d14a1578a852ca2c6443",
+    "polygon-portfolio-graph-tail-seal.sql": "f6c18bff286906b30d0321b5743218e5af76aec49042bccd71caba7d41698b58"
+  },
+  "cohorts": [
+    {
+      "subscribers": 1000,
+      "waves": [
+        {
+          "number": 1,
+          "purchased": 145,
+          "financialP95Ms": {
+            "reserveMs": 37.502,
+            "settleMs": 41.723,
+            "constraintsMs": 65.619,
+            "commitMs": 9.7,
+            "totalTransactionMs": 186.343,
+            "queueWaitMs": 1753.705
+          },
+          "certifiedTailCount": 145,
+          "within30s": 145,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 6,
+          "expiredBeforeTransaction": 849,
+          "commitP95Ms": 1883,
+          "lastCommitMs": 1987,
+          "audit": {
+            "purchases": 145,
+            "cashDebits": 145,
+            "totalDebitedUsd": 1450,
+            "freeUsd": 198550,
+            "repeatOwners": 0,
+            "distribution": {
+              "0": 855,
+              "1": 145
+            }
+          }
+        },
+        {
+          "number": 2,
+          "purchased": 159,
+          "financialP95Ms": {
+            "reserveMs": 29.376,
+            "settleMs": 42.644,
+            "constraintsMs": 55.164,
+            "commitMs": 9.913,
+            "totalTransactionMs": 150.148,
+            "queueWaitMs": 1782.596
+          },
+          "certifiedTailCount": 159,
+          "within30s": 159,
+          "lateBookCommits": 0,
+          "serializationRetries": 0,
+          "serializationExpired": 0,
+          "expiredDuringTransaction": 8,
+          "expiredBeforeTransaction": 833,
+          "commitP95Ms": 1885,
+          "lastCommitMs": 1973,
+          "audit": {
+            "purchases": 304,
+            "cashDebits": 304,
+            "totalDebitedUsd": 3040,
+            "freeUsd": 196960,
+            "repeatOwners": 0,
+            "distribution": {
+              "0": 696,
+              "1": 304
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "final": {
+    "purchases": 304,
+    "cashDebits": 304,
+    "totalDebitedUsd": 3040,
+    "freeUsd": 196960,
+    "repeatOwners": 0,
+    "distribution": {
+      "0": 696,
+      "1": 304
+    }
+  },
+  "replayedAfterServerRestart": 304
+}
+END_RESULT 1000 fused

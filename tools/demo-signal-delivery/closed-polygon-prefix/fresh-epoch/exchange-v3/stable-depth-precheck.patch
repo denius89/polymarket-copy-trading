@@ -1,0 +1,76 @@
+--- a/tools/demo-signal-delivery/closed-polygon-prefix/fresh-epoch/exchange-v3/run-closed-exchange-v3-depth-1209.py
++++ b/tools/demo-signal-delivery/closed-polygon-prefix/fresh-epoch/exchange-v3/run-closed-exchange-v3-depth-1209.py
+@@ -1,4 +1,4 @@
+-"""Read-only depth precheck for the existing one-pin closed ExchangeV3 trial."""
++"""Read-only stable-depth precheck for the one-pin closed ExchangeV3 trial."""
+ from concurrent.futures import ThreadPoolExecutor
+ from fractions import Fraction
+ from hashlib import sha256
+@@ -28,6 +28,8 @@
+ SIGNAL_MS = 30_000
+ MIN_PIN_MS = 8_000
+ DEMO_BUDGET = Fraction(5)
++DEPTH_BUFFER = 4
++SECOND_POLL_SECONDS = 0.6
+
+
+ def remaining_ms(item, now_ms):
+@@ -64,16 +66,38 @@
+     if len(each['fills']) != 1:
+         raise GateSkip('PREPIN_V3_SINGLE_LEVEL')
+     try:
+-        pair = quote(book, 'BUY', policy, budget=2 * DEMO_BUDGET)
++        buffered = quote(book, 'BUY', policy, budget=DEPTH_BUFFER * DEMO_BUDGET)
+     except GateSkip as error:
+-        raise GateSkip('PREPIN_PAIR_' + error.reason) from error
+-    if len(pair['fills']) != 1 or book.asks[0][1] < 2 * rational(each['fills'][0]['quantity']):
+-        raise GateSkip('PREPIN_PAIR_SINGLE_LEVEL')
++        raise GateSkip('PREPIN_BUFFER_' + error.reason) from error
++    best_price, available = book.asks[0]
++    if len(buffered['fills']) != 1 or available < DEPTH_BUFFER * rational(each['fills'][0]['quantity']):
++        raise GateSkip('PREPIN_BUFFER_SINGLE_LEVEL')
+     if not fresh():
+         raise GateSkip('PREPIN_BOOK_AGE')
+-    # Deliberately return only telemetry. Neither parsed levels nor a quote can
+-    # reach the financial broker or be reused after the original signal is pinned.
+-    return utc() - source_ms
++    return source_ms, best_price
++
++
++def detect_stable_depth(market, policy, baseline, item, *, fetch, clock, utc, wait):
++    from book_engine import GateSkip
++
++    def sample():
++        if remaining_ms(item, utc()) <= MIN_PIN_MS:
++            raise GateSkip('PREPIN_SIGNAL_EXPIRED')
++        payload, received = fetch(market, 1.25)
++        return prescreen_depth(market, policy, baseline, payload, received, clock=clock, utc=utc)
++
++    first_ms, first_best = sample()
++    wait(SECOND_POLL_SECONDS)
++    second_ms, second_best = sample()
++    if second_ms <= first_ms:
++        raise GateSkip('PREPIN_BOOK_NOT_ADVANCED')
++    if first_best != second_best:
++        raise GateSkip('PREPIN_BEST_PRICE_MOVED')
++    age = utc() - second_ms
++    if not 0 <= age <= BOOK_MS:
++        raise GateSkip('PREPIN_BOOK_AGE')
++    # Keep only telemetry. Both samples and the best price stay local to selection.
++    return age
+
+
+ def probe(item, *, clock=time.monotonic_ns, utc=lambda: time.time_ns() // 1_000_000):
+@@ -95,10 +119,8 @@
+     (_, _, policy, baseline, exchange), _ = prepare_market(market)
+     if exchange != EXCHANGE_V3:
+         raise GateSkip('PREPIN_MARKET_IDENTITY')
+-    if remaining_ms(item, utc()) <= MIN_PIN_MS:
+-        raise GateSkip('PREPIN_SIGNAL_EXPIRED')
+-    payload, received = http_book(market, 1.25)
+-    return prescreen_depth(market, policy, baseline, payload, received, clock=clock, utc=utc)
++    return detect_stable_depth(market, policy, baseline, item, fetch=http_book,
++                               clock=clock, utc=utc, wait=time.sleep)
+
+
+ def confirmed_selection(stock, depth_probe=probe, utc=lambda: time.time_ns() // 1_000_000):

@@ -1,0 +1,34 @@
+--- a/limitless_base_detection.py
++++ b/limitless_base_detection.py
+@@ -71,9 +71,10 @@
+                 reply = read_header(endpoint, 'latest')
+                 head = int(reply['number'], 16)
+                 self.last_head = head
++                # A lagging provider does not know whether its peer has progressed.
++                if self.cursor is not None and head <= self.cursor:
++                    continue
+                 if self.unread is None:
+-                    if self.cursor is not None and self.cursor >= head:
+-                        return None
+                     if self.cursor is None or head - self.cursor <= BATCH_SIZE:
+                         # Re-read the recent tip on progress so short reorgs can
+                         # surface new logs without dropping an unread interval.
+@@ -82,13 +83,14 @@
+                         low = self.cursor + 1
+                         self.unread = low, min(head, low + self.catchup_batch - 1)
+                 low, high = self.unread
++                # Request only a contiguous prefix the provider has reached.
++                # A successful acknowledgment advances to its explicit upper bound.
++                high = min(high, head)
++                if high < low:
++                    continue
+                 if endpoint == source.BASE_LEGACY_DISCOVERY:
+                     high = min(high, low + DRPC_LOG_BLOCK_LIMIT - 1)
+                 requested = low, high
+-                # Some providers return only the portion below their head. Never
+-                # accept an empty or truncated response when the peer is behind.
+-                if head < high:
+-                    raise ValueError('Base provider has not reached the unread range')
+                 if self.cursor_hash is not None:
+                     previous = read_header(endpoint, hex(self.cursor))
+                     if previous.get('hash') != self.cursor_hash:
