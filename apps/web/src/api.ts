@@ -96,7 +96,20 @@ export interface CommandReply {commandRef:CommandRef;receipt:CommandReceipt;next
 export async function saveDraft(inputs:CopyInputs, trader:Trader, locale:Locale, commandId:string, draft?:{draftId:string;draftVersion:string}):Promise<CommandReply> {
   const body={requestSchemaVersion:'v1',clientCommandId:commandId,locale,step:'configure',entryContext:'catalog',venueId:trader.venueId,traderId:trader.traderId,...inputs,...(draft?{expectedDraftVersion:draft.draftVersion}:{})};
   const path=draft?`/api/demo/drafts/${draft.draftId}`:'/api/demo/drafts';
-  const r=await api<CommandReply>(path,{method:draft?'PATCH':'POST',body:JSON.stringify(body)});return r.data;
+  try {
+    const reply=await api<CommandReply>(path,{method:draft?'PATCH':'POST',body:JSON.stringify(body)});
+    return reply.data;
+  } catch(error) {
+    // A committed draft rejection is returned as a receipt with HTTP 409.
+    if(error instanceof ApiError&&error.status===409) {
+      const reply=error.details as Partial<CommandReply>|null;
+      if(reply?.receipt?.outcome==='rejected'&&typeof reply.receipt.reasonCode==='string'&&
+        parseCommandRef(reply.commandRef,'C04',commandId)) {
+        throw new ApiError(error.status,reply.receipt.reasonCode,error.nextAction,error.details);
+      }
+    }
+    throw error;
+  }
 }
 export interface Review {reviewId:string;draftId:string;draftVersion:string;ownerKind:'user'|'guest';allowedToStart:boolean;requiresAuthentication:boolean;primaryReasonCode:string|null;reasonDetails:{code:string;params:Record<string,unknown>}[];warnings:{code:string;params:Record<string,unknown>}[];expectedSlot:{state:'absent'|'present'|'not_applicable';generation?:string};rawBudget:string|null;rawFixedAmount:string|null;rawCopyPercent:string|null;selectedMode:'fixed'|'percent'|null;expiresAt:string}
 export async function validateDraft(draftId:string,draftVersion:string,proposedTimezone:string|null):Promise<Review> {const r=await post('/api/demo/validate',{requestSchemaVersion:'v1',draftId,expectedDraftVersion:draftVersion,proposedTimezone});return r.data.review;}
