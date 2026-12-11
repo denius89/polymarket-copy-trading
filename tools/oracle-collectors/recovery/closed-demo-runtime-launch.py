@@ -121,6 +121,21 @@ def ready(unit, argv, owner, working_directory):
     return str(UUID(hex=invocation))
 
 
+def prepare_limitless_anchor(policy, profile_path):
+    preparation = policy.get("anchorPreparation")
+    if not isinstance(preparation, dict) or set(preparation) != {"program", "sha256", "configuration"}:
+        raise ValueError("The Limitless broker requires an approved anchor preparer")
+    program = Path(preparation["program"])
+    configuration = Path(preparation["configuration"])
+    if sha256(root_file(program)).hexdigest() != preparation["sha256"]:
+        raise ValueError("The Limitless anchor preparer differs from the approved release")
+    root_file(configuration)
+    completed = run(["/usr/bin/python3", "-B", str(program), str(profile_path), str(configuration)],
+                    check=False, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, timeout=15)
+    if completed.returncode != 0:
+        raise ValueError("The Limitless anchor preparation did not succeed")
+
+
 def launch(config, request, token, profile):
     policy = config["venues"][profile["venue"]]
     require_prepared_anchor = policy.get("requirePreparedAnchor", False)
@@ -141,6 +156,10 @@ def launch(config, request, token, profile):
     lock = os.open(str(runtime)+".lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
     try:
         flock(lock, LOCK_EX | LOCK_NB)
+        if profile["venue"] == "limitless" and require_prepared_anchor:
+            if authorize(config, request, token) != profile:
+                raise ValueError("The authorized runtime profile changed before anchor preparation")
+            prepare_limitless_anchor(policy, runtime)
         instance = start_authorized(config, request, token, profile, unit, argv, account.pw_name,
                                     working_directory, policy["seconds"])
     finally:

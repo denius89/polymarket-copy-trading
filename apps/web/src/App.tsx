@@ -84,6 +84,10 @@ function useCurrentSessionRead() {
   const [reloadKey,setReloadKey]=useState(0);
   const [state,setState]=useState<{loading:boolean;data:CurrentSessionResponse|null;error:unknown}>({loading:true,data:null,error:null});
   useEffect(()=>{
+    if(!getSelectedLoginId()){
+      setState({loading:false,data:null,error:new ApiError(401,'AUTH_REQUIRED')});
+      return;
+    }
     const controller=new AbortController();
     setState({loading:true,data:null,error:null});
     currentSession(controller.signal).then(data=>{
@@ -96,9 +100,18 @@ function useCurrentSessionRead() {
   return {...state,reload:()=>setReloadKey(key=>key+1)};
 }
 function SessionReadState({loading,error,onRetry,children}:{loading:boolean;error:unknown;onRetry:()=>void;children:React.ReactNode}) {
-  const {locale}=useSession(),t=useText();
+  const {locale}=useSession(),t=useText(),location=useLocation();
   if(loading)return <p role="status" className="text-secondary">{t.loading}</p>;
-  if(error!==null)return <Notice tone="error"><div className="flex flex-wrap items-center justify-between gap-3"><span>{describe(error,locale)}</span><Button variant="secondary" onClick={onRetry}>{t.retry}</Button></div></Notice>;
+  if(error!==null)return <Notice tone="error">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <span>{describe(error,locale)}</span>
+      {needsLogin(error)
+        ? <Link className="ui-btn ui-btn-secondary" to="/login" onClick={()=>{
+            sessionStorage.setItem('shadow.afterLogin',location.pathname);
+          }}>{t.login}</Link>
+        : <Button variant="secondary" onClick={onRetry}>{t.retry}</Button>}
+    </div>
+  </Notice>;
   return <>{children}</>;
 }
 function Home(){
