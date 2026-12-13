@@ -859,6 +859,107 @@ jobs:
               console.log(JSON.stringify({checkpoint:'scoped_permits_fault_isolation',invalidBatchApplied:0,stillFreshSettled:4,expiredStayedUnchanged:1,
                 partialReplayNewWriteRejected:true,singleEligibleSettled:1,duplicateExecutions:0,scope:'native stock financial core and synthetic lease fault; no production'}));
 
+              phase='prove two independent quote preparations through one serial native writer';
+              const twoRoutes=[...provisionPools.keys()].map(id=>storedRoutes.find(r=>r.ledger_id===id&&plans.has(r.session_id)&&![...five,...six].some(x=>x.session_id===r.session_id)));
+              assert.equal(twoRoutes.length,2);
+              assert.ok(twoRoutes.every(Boolean));
+              const handles=twoRoutes.map(r=>provisionPools.get(r.ledger_id));
+              const markets=twoRoutes.map(r=>byCohort(exactTargets.get(r.session_id)).conditionId);
+              assert.equal(new Set(markets).size,2);
+              const scopeBefore=[];
+              for(const [i,r] of twoRoutes.entries()){
+                const actor=users.find(u=>u.uid===r.owner_id);
+                const view=await call(actor,current,undefined,read);
+                assert.equal(view.status,200);
+                assert.deepEqual(view.body.session.financial.freeCash,q(180));
+                const rows=(await handles[i].query('SELECT id FROM live_buy_core.executions WHERE session_id=$1 ORDER BY version',[r.session_id])).rows;
+                assert.equal(rows.length,2);
+                scopeBefore.push(rows.map(x=>x.id));
+              }
+              const deferredPrep=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
+              const firstEntered=deferredPrep(), letFirstProceed=deferredPrep();
+              const counter={started:0,max:0,active:0};
+              let serialNative=Promise.resolve();
+              const serialJob=fn=>{
+                const next=serialNative.then(async()=>{
+                  counter.started++;counter.active++;
+                  counter.max=Math.max(counter.max,counter.active);
+                  try{return await fn();}finally{counter.active--;}
+                });
+                serialNative=next.catch(()=>{});
+                return next;
+              };
+              function prepareScoped(i,stale=false){
+                const route=twoRoutes[i], target=exactTargets.get(route.session_id), bookAt=Date.now()-(stale?2100:0);
+                assert.equal(route.owner_id,target.owner_id);
+                const reserve={commandId:randomUUID(),intentId:randomUUID(),observationId:randomUUID(),expectedVersion:'5',...byCohort(target),
+                  sizingRevisionId:target.settings_revision_id,admissionRevisionId:target.settings_revision_id,evidenceRef:'two-market-serial-writer-fixture',
+                  desiredNotional:q(2),fullQuantity:q(4),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'};
+                const settle={commandId:randomUUID(),intentId:reserve.intentId,expectedVersion:'6',confirmationId:randomUUID(),evidenceRef:reserve.evidenceRef,
+                  fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(4),quantityFee:q(0),cashFee:q(0)}]};
+                return {i,route,bookAt,reserve,settle};
+              }
+              const writePrepared=(p,{pause=false,loseAck=false}={})=>serialJob(async()=>{
+                const ledger=handles[p.i], sid=p.route.session_id;
+                if(pause){firstEntered.resolve();await letFirstProceed.promise;}
+                if(Date.now()-p.bookAt>=1975)throw new Error('FIXTURE_BOOK_STALE');
+                const receipt=await inLedgerTransaction(ledger,true,async connection=>{
+                  const match=(await connection.query('SELECT pm_route.matches($1,$2,$3) AS matched',[p.route.ledger_id,sid,p.route.owner_id])).rows[0].matched;
+                  assert.equal(match,true);
+                  await connection.query('SELECT live_buy_core.reserve($1,$2) AS result',[sid,p.reserve]);
+                  const ns=(await connection.query("SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2",[sid,p.reserve.intentId])).rows[0].ms;
+                  p.settle.fills[0].executedAt=new Date(Number(ns)).toISOString();
+                  const result=(await connection.query('SELECT live_buy_core.settle($1,$2) AS result',[sid,p.settle])).rows[0].result;
+                  await connection.query('SET CONSTRAINTS ALL IMMEDIATE');
+                  const stamp=(await connection.query("SELECT ceil(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms")).rows[0].ms;
+                  if(Number(stamp)-p.bookAt>=1975)throw new Error('FIXTURE_BOOK_STALE');
+                  return result;
+                });
+                if(loseAck)throw new Error('FIXTURE_ACK_LOST_AFTER_COMMIT');
+                return receipt;
+              });
+              // Stale inputs are rejected before creating commands, for both markets.
+              const expired=twoRoutes.map((_,i)=>prepareScoped(i,true));
+              for(const p of expired)await assert.rejects(writePrepared(p),e=>e.message==='FIXTURE_BOOK_STALE');
+              for(const p of expired){
+                const ids=(await handles[p.i].query('SELECT id FROM live_buy_core.executions WHERE session_id=$1 ORDER BY version',[p.route.session_id])).rows.map(v=>v.id);
+                assert.deepEqual(ids,scopeBefore[p.i]);
+              }
+              const pA=prepareScoped(0);
+              const aResult=assert.rejects(writePrepared(pA,{pause:true,loseAck:true}),e=>e.message==='FIXTURE_ACK_LOST_AFTER_COMMIT');
+              await firstEntered.promise;
+              let pB,bResult;
+              try{
+                pB=prepareScoped(1);
+                assert.equal(counter.active,1);
+                assert.notEqual(pA.reserve.conditionId,pB.reserve.conditionId);
+                bResult=writePrepared(pB);
+              } finally{letFirstProceed.resolve();}
+              await aResult;
+              await bResult;
+              assert.equal(counter.max,1);
+              const executed=[];
+              for(const p of [pA,pB]){
+                const recovery=new pg.Pool({...settings,database:handles[p.i].options.database,max:1});
+                try{
+                  const rows=(await recovery.query("SELECT id,ceil(extract(epoch FROM pg_xact_commit_timestamp(xmin))*1000)::bigint AS ms FROM live_buy_core.executions WHERE session_id=$1 AND command_id=$2",[p.route.session_id,p.settle.commandId])).rows;
+                  assert.equal(rows.length,1);
+                  assert.ok(rows[0].ms&&Number(rows[0].ms)-p.bookAt<=2000);
+                  const own=users.find(u=>u.uid===p.route.owner_id);
+                  const view=await call(own,current,undefined,read);
+                  const activityResult=await call(own,activity(p.route.session_id).replace('limit=2','limit=5'),undefined,read);
+                  assert.equal(view.status,200);assert.equal(activityResult.status,200);
+                  assert.deepEqual(view.body.session.financial.freeCash,q(178));
+                  assert.deepEqual(activityResult.body.items.map(v=>v.executionId),[...scopeBefore[p.i],rows[0].id]);
+                  await inLedgerTransaction(recovery,true,async c=>c.query('SELECT live_buy_core.settle($1,$2) AS result',[p.route.session_id,p.settle]));
+                  assert.equal((await recovery.query('SELECT count(*)::int AS n FROM live_buy_core.executions WHERE session_id=$1',[p.route.session_id])).rows[0].n,3);
+                  executed.push(rows[0].id);
+                } finally{await recovery.end();}
+              }
+              assert.equal(new Set(executed).size,2);
+              console.log(JSON.stringify({checkpoint:'two_market_prep_serial_native',markets:2,parallelPreparation:true,nativeWritersMax:counter.max,
+                freshWrites:2,staleWrites:0,ackLostAfterCommitAndRecovered:1,duplicateExecutions:0,ownerHTTP:2,scope:'#324 stock core with synthetic scoped preparation, controlled ack loss'}));
+
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
               await Promise.all([...provisionPools.values(),...ledgers.values()].map(p=>p.end()));
