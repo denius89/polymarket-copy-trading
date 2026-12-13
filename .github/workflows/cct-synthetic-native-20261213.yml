@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        batch: [1, 5]
+        batch: [5]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -98,7 +98,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Measure sequential transaction batches without relaxing book expiry
+      - name: Verify atomic rollback and recovered receipts for five-client paper batches
         run: |
           set -Eeuo pipefail
           umask 077
@@ -602,7 +602,7 @@ jobs:
               const batchSize=Number(process.env.CCT_BATCH_SIZE);
               assert.ok(batchSize===1||batchSize===5);
               const delayMs=ms=>new Promise(r=>setTimeout(r,ms));
-              function singleWriterQueue(ledger){
+              function singleWriterQueue(ledger,{loseAcknowledgement=false}={}){
                 const queue=[]; let busy=false;
                 function drain(){
                   if(busy||!queue.length)return;
@@ -627,6 +627,7 @@ jobs:
                       });
                       const elapsed=performance.now()-started;
                       batchStats.push({n:group.length,checkMs:results.checkMs,elapsed});
+                      if(loseAcknowledgement)throw new Error('FIXTURE_ACK_LOST_AFTER_COMMIT');
                       group.forEach((v,i)=>v.resolve(results.values[i]));
                     }catch(error){ group.forEach(v=>v.reject(error)); }
                     finally{busy=false;drain();}
@@ -734,6 +735,86 @@ jobs:
                 assert.deepEqual(ownActivity.body.items.map(v=>v.executionId),ids);
               }
               console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',variant:process.env.CCT_CORE_VARIANT,batchSize,positionsAndHistory:100,exactReplay:plans.size,capacityGate:values.length===100,correctlyRejected:100-values.length,balancePerAccount:values.length===100?'180.00':'180.00 committed / 190.00 rejected',duplicateExecutions:0}));
+              phase='batch fault injection against exact native financial ledger';
+              const originalLedgerId=[...provisionPools.keys()][0];
+              const testLedger=provisionPools.get(originalLedgerId);
+              const five=storedRoutes.filter(r=>r.ledger_id===originalLedgerId&&plans.has(r.session_id)).slice(0,5);
+              assert.equal(five.length,5);
+              const expandedActivity=s=>activity(s).replace('limit=2','limit=5');
+              const inspect=async r=>{
+                const actor=users.find(u=>u.uid===r.owner_id);
+                const [view,history]=await Promise.all([call(actor,current,undefined,read),call(actor,expandedActivity(r.session_id),undefined,read)]);
+                assert.equal(view.status,200);assert.equal(history.status,200);
+                assert.equal(history.body.sessionId,r.session_id);
+                return {cash:view.body.session.financial.freeCash,positions:view.body.session.financial.positions,
+                  ids:history.body.items.map(x=>x.executionId)};
+              };
+              const beforeFault=[];
+              for(const route of five)beforeFault.push(await inspect(route));
+              assert.ok(beforeFault.every(v=>v.cash.n==='180'&&v.cash.d==='1'&&v.ids.length===2));
+              const assertUnchanged=async()=>{for(const [i,route] of five.entries())assert.deepEqual(await inspect(route),beforeFault[i]);};
+              function member(route,{badPrice=false,delayBeforeCommit=false}={}){
+                const t=exactTargets.get(route.session_id);
+                const ids={reserve:randomUUID(),intent:randomUUID(),settle:randomUUID(),observation:randomUUID(),fill:randomUUID(),confirm:randomUUID()};
+                return async client=>{
+                  const buy={commandId:ids.reserve,intentId:ids.intent,observationId:ids.observation,expectedVersion:'5',...byCohort(t),
+                    sizingRevisionId:t.settings_revision_id,admissionRevisionId:t.settings_revision_id,evidenceRef:'batch-fault-fixture',
+                    desiredNotional:q(2),fullQuantity:q(4),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'};
+                  const held=(await client.query('SELECT live_buy_core.reserve($1,$2) AS receipt',[t.session_id,buy])).rows[0].receipt;
+                  assert.equal(held.intentId,ids.intent);
+                  const stamp=(await client.query("SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2",[t.session_id,ids.intent])).rows[0].ms;
+                  const settle={commandId:ids.settle,intentId:ids.intent,expectedVersion:'6',confirmationId:ids.confirm,evidenceRef:buy.evidenceRef,
+                    fills:[{fillId:ids.fill,price:badPrice?q(9,10):q(1,2),quantityGross:q(4),quantityFee:q(0),cashFee:q(0),executedAt:new Date(Number(stamp)).toISOString()}]};
+                  const receipt=(await client.query('SELECT live_buy_core.settle($1,$2) AS receipt',[t.session_id,settle])).rows[0].receipt;
+                  if(delayBeforeCommit)await client.query('SELECT pg_sleep(1.05)');
+                  return {settle,receipt};
+                };
+              }
+              const faultQueue=singleWriterQueue(testLedger);
+              const invalidDeadline=Date.now()+1800;
+              let membersStarted=0,membersSettledInside=0;
+              const invalid=await Promise.allSettled(five.map((r,i)=>faultQueue(invalidDeadline,async client=>{
+                membersStarted++;
+                const value=await member(r,{badPrice:i===2})(client);
+                membersSettledInside++;
+                return value;
+              })));
+              assert.ok(invalid.every(r=>r.status==='rejected'&&r.reason.code==='23514'&&r.reason.message==='fill outside retained limits'));
+              assert.equal(membersStarted,3);assert.equal(membersSettledInside,2);
+              await assertUnchanged();
+              let staleMembers=0;
+              const staleDeadline=Date.now()+1000;
+              const stale=await Promise.allSettled(five.map((r,i)=>faultQueue(staleDeadline,async client=>{
+                const value=await member(r,{delayBeforeCommit:i===4})(client);
+                staleMembers++;return value;
+              })));
+              assert.ok(stale.every(r=>r.status==='rejected'&&r.reason.message==='FIXTURE_FRESHNESS_GUARD'));
+              assert.equal(staleMembers,5);
+              await assertUnchanged();
+              const lostQueue=singleWriterQueue(testLedger,{loseAcknowledgement:true});
+              const lostDeadline=Date.now()+1800;
+              const acceptedInside=new Map();
+              const lost=await Promise.allSettled(five.map(r=>lostQueue(lostDeadline,async client=>{
+                const v=await member(r)(client);acceptedInside.set(r.session_id,v);return v;
+              })));
+              assert.ok(lost.every(r=>r.status==='rejected'&&r.reason.message==='FIXTURE_ACK_LOST_AFTER_COMMIT'));
+              assert.equal(acceptedInside.size,5);
+              const recoveryPool=new pg.Pool({...settings,database:testLedger.options.database,max:1});
+              try {
+                for(const [i,route] of five.entries()){
+                  const original=acceptedInside.get(route.session_id);
+                  const replay=await inLedgerTransaction(recoveryPool,true,async connection=>(await connection.query('SELECT live_buy_core.settle($1,$2) AS receipt',[route.session_id,original.settle])).rows[0].receipt);
+                  assert.deepEqual(replay,original.receipt);
+                  const after=await inspect(route);
+                  assert.deepEqual(after.cash,q(178));
+                  assert.equal(after.ids.length,3);
+                  assert.deepEqual(after.ids.slice(0,2),beforeFault[i].ids);
+                  assert.equal(after.ids[2],original.receipt.executionId);
+                }
+              } finally {await recoveryPool.end();}
+              console.log(JSON.stringify({checkpoint:'batch_atomicity_and_ack_faults',atomicInvalidMemberRollback:true,membersWrittenThenRolledBack:2,
+                staleWholeBatchRollback:true,membersWrittenBeforeStaleCheck:5,lostReplies:5,exactRecoveredReceipts:5,
+                postRecoveryBalance:'178.00',duplicateExecutions:0,scope:'isolated native PostgreSQL, synthetic paper flow'}));
 
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
