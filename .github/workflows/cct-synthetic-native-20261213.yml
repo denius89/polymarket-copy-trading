@@ -52,15 +52,19 @@ jobs:
           dir="$RUNNER_TEMP/cct-native"
           install -d -m 0777 "$dir/socket"
           args=(run -d --name "$DB_CONTAINER" --network none
-            --mount "type=bind,source=$dir/socket,target=/cct-socket"
+            --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
             -e POSTGRES_DB=pilot_trial_local
             -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
-            -c "listen_addresses=" -c unix_socket_directories=/cct-socket
+            -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
             -c unix_socket_permissions=0777)
           docker "${args[@]}" >/dev/null
           for i in {1..60}; do
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER")" != true ]]; then
+              docker logs --tail 35 "$DB_CONTAINER" >&2
+              exit 1
+            fi
             if docker logs "$DB_CONTAINER" 2>&1 | grep -F 'PostgreSQL init process complete; ready for start up.' >/dev/null &&
-               docker exec "$DB_CONTAINER" pg_isready -q -h /cct-socket -U postgres -d pilot_trial_local; then
+               docker exec "$DB_CONTAINER" pg_isready -q -h /var/run/postgresql -U postgres -d pilot_trial_local; then
               exit 0
             fi
             sleep 1
