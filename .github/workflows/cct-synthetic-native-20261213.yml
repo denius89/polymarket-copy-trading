@@ -49,13 +49,18 @@ jobs:
           export PATH="$dir/node-v24.9.0-linux-x64/bin:$PATH"
           cd kit/api
           npm ci --ignore-scripts --no-audit --no-fund
-      - name: Start disposable PostgreSQL on a private Unix socket only
+      - name: Prepare disposable PostgreSQL launcher
         run: |
           set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/cct-native/start-db.sh" <<'CCT_LAUNCHER'
+          set -Eeuo pipefail
           dir="$RUNNER_TEMP/cct-native"
-          install -d -m 0777 "$dir/socket"
+          case "${CCT_INTEGRATED_VARIANT:-}" in stock|coalesced) ;; *) exit 64 ;; esac
+          socket="$dir/socket-$CCT_INTEGRATED_VARIANT"
+          [[ "${CCT_SMOKE_SOCKET:-}" == "$socket" ]]
+          install -d -m 0777 "$socket"
           args=(run -d --name "$DB_CONTAINER" --network none
-            --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
+            --mount "type=bind,source=$socket,target=/var/run/postgresql"
             -e POSTGRES_DB=pilot_trial_local
             -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
             -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
@@ -74,12 +79,13 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
+          CCT_LAUNCHER
+          bash -n "$RUNNER_TEMP/cct-native/start-db.sh"
       - name: Compare stock and coalesced integrity on the collector-to-purchase path
         run: |
           set -Eeuo pipefail
           umask 077
           dir="$RUNNER_TEMP/cct-native"
-          export CCT_SMOKE_SOCKET="$dir/socket"
           node="$dir/node-v24.9.0-linux-x64/bin/node"
           cd "$dir/kit/polygon-live-buy-compose-20261113"
           cat > ../collector/range-smoke.py <<'CCT_PY'
@@ -240,7 +246,7 @@ jobs:
           import {setTimeout as delay} from 'node:timers/promises';
           const socket=process.env.CCT_SMOKE_SOCKET;
           const container=process.env.DB_CONTAINER;
-          assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket');
+          assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket-'+process.env.CCT_INTEGRATED_VARIANT);
           assert.equal(container,'cct-synthetic-native-pg');
           const variant=process.env.CCT_INTEGRATED_VARIANT;
           const database=new Map([['stock','pilot_trial_integrated_stock'],['coalesced','pilot_trial_integrated_coalesced']]).get(variant);
@@ -400,7 +406,11 @@ jobs:
           CCT_TEST
           "$node" --check ./cct-native-smoke.mjs
           for variant in stock coalesced; do
-            CCT_INTEGRATED_VARIANT="$variant" "$node" ./cct-native-smoke.mjs | tee "$dir/check-result-$variant.json"
+            export CCT_INTEGRATED_VARIANT="$variant"
+            export CCT_SMOKE_SOCKET="$dir/socket-$variant"
+            bash "$dir/start-db.sh"
+            "$node" ./cct-native-smoke.mjs | tee "$dir/check-result-$variant.json"
+            docker rm -fv "$DB_CONTAINER" >/dev/null
           done
           printf '%s\n' 'Synthetic smoke only: one Polymarket BUY from the real canonical-range parser using synthetic RPC; one Limitless session for cross-account and recovery checks. No live collector or Limitless BUY is certified.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable database and volumes
