@@ -69,7 +69,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Compare one, two and eight parallel financial writers
+      - name: Compare stock integrity checks with deferred per-session validation
         run: |
           set -Eeuo pipefail
           umask 077
@@ -77,6 +77,87 @@ jobs:
           export CCT_SMOKE_SOCKET="$dir/socket"
           node="$dir/node-v24.9.0-linux-x64/bin/node"
           cd "$dir/kit/finance"
+          cat > coalesced-validation-prototype.sql <<'CCT_SQL'
+          -- Synthetic benchmark only. Every touched session still runs the stock
+          -- full-history validator, once per deferred validation boundary.
+          BEGIN;
+          SET LOCAL search_path=pg_catalog;
+          DO $gate$
+          DECLARE expected text[]:=ARRAY[
+           'audit','executions','fills','heads','intents','journal_entries','lots','outbox','positions',
+           'receipts','reservation_events','scopes','snapshots'
+          ];
+          BEGIN
+           IF current_database()<>'cct_core_coalesced_two'
+              OR inet_server_addr() IS NOT NULL OR current_setting('listen_addresses')<>''
+              OR EXISTS (SELECT FROM live_buy_core.scopes)
+              OR EXISTS (SELECT FROM pg_namespace WHERE nspname IN ('polygon','polygon_buy','limitless_buy'))
+              OR (SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') FROM pg_proc WHERE oid='live_buy_core.valid(uuid)'::regprocedure)
+                   IS DISTINCT FROM '723ac5969e101f5ba44679adad2c6de94f7a360df2194a6c731f790d771ab065'
+              OR (SELECT array_agg(r.relname::text ORDER BY r.relname)
+                  FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid
+                  WHERE r.relnamespace='live_buy_core'::regnamespace
+                  AND t.tgname='complete_graph' AND t.tgenabled='O' AND t.tgdeferrable AND t.tginitdeferred
+                  AND t.tgfoid='live_buy_core.enforce()'::regprocedure)
+                 IS DISTINCT FROM expected
+           THEN RAISE EXCEPTION 'Expected stock integrity contract in a fresh, isolated benchmark database'; END IF;
+          END
+          $gate$;
+
+          CREATE TABLE live_buy_core.validation_dirty(
+           tx xid8 NOT NULL,
+           session_id uuid NOT NULL,
+           PRIMARY KEY(tx,session_id)
+          );
+          REVOKE ALL ON TABLE live_buy_core.validation_dirty FROM PUBLIC;
+
+          CREATE FUNCTION live_buy_core.register_dirty_session()
+          RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          DECLARE x xid8 := pg_current_xact_id();
+          BEGIN
+           IF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.session_id IS DISTINCT FROM NEW.session_id) THEN
+            INSERT INTO live_buy_core.validation_dirty VALUES(x,OLD.session_id) ON CONFLICT DO NOTHING;
+           END IF;
+           IF TG_OP<>'DELETE' THEN
+            INSERT INTO live_buy_core.validation_dirty VALUES(x,NEW.session_id) ON CONFLICT DO NOTHING;
+           END IF;
+           RETURN NULL;
+          END
+          $fn$;
+          REVOKE ALL ON FUNCTION live_buy_core.register_dirty_session() FROM PUBLIC;
+
+          CREATE FUNCTION live_buy_core.validate_dirty_session()
+          RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          BEGIN
+           IF NEW.tx IS DISTINCT FROM pg_current_xact_id_if_assigned()
+              OR live_buy_core.valid(NEW.session_id) IS DISTINCT FROM true
+           THEN RAISE EXCEPTION 'incomplete financial graph' USING ERRCODE='23514'; END IF;
+           -- Deleting the marker means any later mutation must schedule a fresh check,
+           -- even if the caller explicitly validated early or used a savepoint.
+           DELETE FROM live_buy_core.validation_dirty WHERE (tx,session_id)=(NEW.tx,NEW.session_id);
+           RETURN NULL;
+          END
+          $fn$;
+          REVOKE ALL ON FUNCTION live_buy_core.validate_dirty_session() FROM PUBLIC;
+
+          CREATE CONSTRAINT TRIGGER complete_graph AFTER INSERT ON live_buy_core.validation_dirty
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION live_buy_core.validate_dirty_session();
+
+          DO $replace$
+          DECLARE n text;
+          BEGIN
+           FOREACH n IN ARRAY ARRAY[
+            'audit','executions','fills','heads','intents','journal_entries','lots','outbox','positions',
+            'receipts','reservation_events','scopes','snapshots'
+           ] LOOP
+            EXECUTE format('DROP TRIGGER complete_graph ON live_buy_core.%I',n);
+            EXECUTE format('CREATE TRIGGER mark_financial_graph AFTER INSERT OR UPDATE OR DELETE ON live_buy_core.%I
+                 FOR EACH ROW EXECUTE FUNCTION live_buy_core.register_dirty_session()',n);
+           END LOOP;
+          END
+          $replace$;
+          COMMIT;
+          CCT_SQL
           cat > cct-financial-core.mjs <<'CCT_TEST'
           import assert from 'node:assert/strict';
           import {randomUUID} from 'node:crypto';
@@ -87,8 +168,9 @@ jobs:
 
           const socket=process.env.CCT_SMOKE_SOCKET;
           assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket');
-          const workers=Number(process.env.CCT_CORE_WRITERS);
-          const database=new Map([[1,'cct_core_sweep_one'],[2,'cct_core_sweep_two'],[8,'cct_core_sweep_eight']]).get(workers);
+          const workers=2;
+          const candidate=process.env.CCT_CORE_VARIANT;
+          const database=new Map([['stock','cct_core_sweep_two'],['coalesced','cct_core_coalesced_two']]).get(candidate);
           assert.ok(database);
           const config={host:socket,database,port:5432,user:'postgres',connectionTimeoutMillis:1500};
           const pool=new pg.Pool({...config,max:9});
@@ -157,6 +239,7 @@ jobs:
             assert.deepEqual(rows(await pool.query("SELECT current_database() AS db,current_setting('server_version_num') AS version,inet_server_addr() IS NULL AS unix,current_setting('listen_addresses') = '' AS isolated")),
                              [{db:database,version:'170012',unix:true,isolated:true}]);
             for(const name of ['001-core.sql','002-state.sql','003-write.sql','004-integrity.sql']) await pool.query(await readFile('./core/'+name,'utf8'));
+            if(candidate==='coalesced')await pool.query(await readFile('./coalesced-validation-prototype.sql','utf8'));
             const admin=await pool.connect();
             try{
               await admin.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -167,6 +250,43 @@ jobs:
               // Warm each account once on the same core, but exclude these transactions from measured waves.
               for(const a of people)assert.equal((await purchase(admin,a,Date.now(),'warm')).status,'committed');
             }finally{admin.release();}
+            // Compare integrity semantics in both variants before taking measurements.
+            const auditSession=people[0].sid;
+            const otherSession=people[1].sid;
+            const readState=async sid=>(await pool.query('SELECT live_buy_core.read_state($1) AS state',[sid])).rows[0].state;
+            const unchanged=[await readState(auditSession),await readState(otherSession)];
+            const mutate=(c,id,bad=false)=>c.query(bad?
+                "UPDATE live_buy_core.positions SET quantity=live_buy_core.q(0,1) WHERE session_id=$1":
+                'UPDATE live_buy_core.positions SET quantity=quantity WHERE session_id=$1',[id]);
+            const correctness=await pool.connect();
+            const invalid=e=>e.code==='23514'&&e.message==='incomplete financial graph';
+            try {
+              await correctness.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+              await mutate(correctness,auditSession);
+              await mutate(correctness,otherSession,true);
+              await assert.rejects(correctness.query('COMMIT'),invalid);
+
+              await correctness.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+              await mutate(correctness,auditSession);
+              await correctness.query('SET CONSTRAINTS live_buy_core.complete_graph IMMEDIATE');
+              await correctness.query('SET CONSTRAINTS live_buy_core.complete_graph DEFERRED');
+              await mutate(correctness,auditSession,true);
+              await assert.rejects(correctness.query('COMMIT'),invalid);
+
+              await correctness.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+              await correctness.query('SET CONSTRAINTS live_buy_core.complete_graph IMMEDIATE');
+              await assert.rejects(mutate(correctness,auditSession,true),invalid);
+              await correctness.query('ROLLBACK');
+
+              await correctness.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+              await mutate(correctness,auditSession);
+              await correctness.query('SAVEPOINT before_invalid');
+              await mutate(correctness,auditSession,true);
+              await correctness.query('ROLLBACK TO SAVEPOINT before_invalid');
+              await correctness.query('COMMIT');
+            }finally{correctness.release();}
+            assert.deepEqual([await readState(auditSession),await readState(otherSession)],unchanged);
+            if(candidate==='coalesced')assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
             const report=[], commits=[];
             for(let wave=0;wave<2;wave++){
               let next=0;
@@ -210,14 +330,16 @@ jobs:
               }
             }finally{replayClient.release();}
             assert.deepEqual(rows(await pool.query('SELECT count(*)::int AS executions,count(DISTINCT (session_id,intent_id))::int AS distinct_intents FROM live_buy_core.executions'))[0],audit);
-            console.log(JSON.stringify({status:'COMPLETE',scope:'stock financial core only; synthetic book, no order collector or production throughput claim',
+            if(candidate==='coalesced')assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
+            console.log(JSON.stringify({status:'COMPLETE',variant:candidate,scope:'financial core only; synthetic book, no order collector or production throughput claim',
+              integrityControls:['damaged second account refused','write after early validation refused','immediate constraint refusal','savepoint rollback remains valid'],
               releaseGateMetInCore:report.every(w=>w.committed===100&&w.late===0&&w.commitWithin30Seconds===100),
               writers:workers,preexistingPurchases:100,duplicatesAfterReplay:0,unknown,report}));
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,message:e.message?.slice(0,200)}));process.exitCode=1}
           finally{await pool.end()}
           CCT_TEST
-          for writers in 1 2 8; do
-            CCT_CORE_WRITERS="$writers" "$node" ./cct-financial-core.mjs | tee "$dir/check-result-$writers.json"
+          for variant in stock coalesced; do
+            CCT_CORE_VARIANT="$variant" "$node" ./cct-financial-core.mjs | tee "$dir/check-result-$variant.json"
           done
           printf '%s\n' 'Financial-core diagnostic only. This job does not certify the integrated release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable database and volumes
