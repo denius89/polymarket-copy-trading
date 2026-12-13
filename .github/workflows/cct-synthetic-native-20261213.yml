@@ -58,9 +58,6 @@ jobs:
           p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<102;n++)'))
           CCT_SEED
 
-          mkdir kit/collector
-          c=tools/oracle-collectors/sources/breakthebank
-          git -C repo archive "$CANDIDATE_COMMIT" -- "$c/personal_range.py" "$c/personal_source.py" "$c/resolver.py" "$c/source.py" "$c/maker_provenance.py" "$c/maker_core.py" "$c/rtds_provenance.py" "$c/numeric_match.py" | tar -xf - -C kit/collector --strip-components=4
           curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
           printf '%s  %s\n' f52ec50e959d72d5c680d9731420b2661cd2a8070e94c7369b6ddfcd8b7278be node-v24.9.0-linux-x64.tar.xz | sha256sum -c
           tar -xf node-v24.9.0-linux-x64.tar.xz
