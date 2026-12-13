@@ -67,6 +67,143 @@ jobs:
           p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<102;n++)'))
           CCT_SEED
 
+          cat > "$dir/venue-read-scope.patch" <<'CCT_VENUE_PATCH'
+          --- a/apps/api/src/paper/service.ts
+          +++ b/apps/api/src/paper/service.ts
+          @@ -11,7 +11,7 @@
+           import type {ActivityRequest} from '../activity-live/reader.ts';
+           import {readImportedActivity, readImportedSession} from '../live-buy/imported-reader.ts';
+           import { readAssignedLedger, resolveFinancialRoute } from '../live-buy/ledger-routing.ts';
+          -import { decodeBuySessionReply, readCurrentFinancial } from '../live-buy/reader.ts';
+          +import { decodeBuySessionReply, readCurrentFinancial, readLimitlessFinancial } from '../live-buy/reader.ts';
+           import { decodeSnapshot } from '../catalog/snapshot.ts';
+           import { c04Request, c05Request, c06Request } from './requests.ts';
+           import { decodeCommand, decodeDraft, decodeReview, decodeSession, timestamp } from './responses.ts';
+          @@ -53,15 +53,18 @@
+             private readonly calendar: CalendarProfile;
+             private readonly startEnabled: boolean;
+             private readonly financialReadEnabled: boolean;
+          +  private readonly ownedVenueReadEnabled: boolean;
+             private readonly financialLedgers?: ReadonlyMap<string, Pick<Pool,'connect'>>;
+          -  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean; financialReadEnabled?:boolean; financialLedgers?:ReadonlyMap<string,Pick<Pool,'connect'>>}) {
+          +  constructor(config: {pool:Pick<Pool,'connect'>; cursor:Awaited<ReturnType<typeof createCursorCodec>>; calendar:CalendarProfile; startEnabled:boolean; financialReadEnabled?:boolean; ownedVenueReadEnabled?:boolean; financialLedgers?:ReadonlyMap<string,Pick<Pool,'connect'>>}) {
+               this.pool=config.pool;this.cursor=config.cursor;this.calendar=config.calendar;this.startEnabled=config.startEnabled;
+               this.financialReadEnabled=config.financialReadEnabled===true;
+          +    this.ownedVenueReadEnabled=config.ownedVenueReadEnabled===true;
+               this.financialLedgers=config.financialLedgers;
+             }
+             async execute(auth: TrustedUserProof, operation: PaperOperation, executionStartedAt=performance.now()): Promise<ApiReply> {
+               let reference:Record<string,unknown>|undefined;
+               let catalogVenueId:string|undefined;
+          +    let scopedFinancialId:string|null|undefined;
+               const write=['save','validate','start'].includes(operation.kind);
+               try {
+                 let body: Record<string,unknown>|undefined;
+          @@ -86,7 +89,38 @@
+                 }
+                 if (this.financialReadEnabled && this.financialLedgers &&
+                     (operation.kind === 'session' || operation.kind === 'activity-live')) {
+          -        const sessionId = operation.kind === 'session' ? operation.sessionId : operation.request.sessionId;
+          +        let sessionId = operation.kind === 'session' ? operation.sessionId : operation.request.sessionId;
+          +        if (this.ownedVenueReadEnabled) {
+          +          const scoped=await withPolygonTransaction(this.pool,'read',async tx=>{
+          +            const raw=await tx.call('paper_session_venue_v1',{auth,session_id:sessionId});
+          +            let scope:Record<string,unknown>;
+          +            try{
+          +              scope=exactObject(raw,['http','sessionId','venueCode']);
+          +              if(scope.http!==200||
+          +                 (sessionId!==null&&scope.sessionId!==sessionId)||
+          +                 (scope.sessionId===null?scope.venueCode!==null:
+          +                  !uuid(scope.sessionId)||(scope.venueCode!=='limitless'&&scope.venueCode!=='polymarket')))
+          +                throw new Error();
+          +            }catch{throw new StorageRecordUnavailable();}
+          +            if(scope.sessionId===null)
+          +              return {sid:null,reply:{status:200,body:{session:null,...navigation()}} as ApiReply};
+          +            const sid=scope.sessionId as string;
+          +            if(scope.venueCode==='limitless'){
+          +              if(operation.kind==='session'){
+          +                const q04=decodeSession(await tx.call('q04_session',{auth,session_id:sid}),sid);
+          +                const result=await readLimitlessFinancial(tx,auth,q04);
+          +                return {sid,reply:{status:200,body:{...result,...navigation()}} as ApiReply};
+          +              }
+          +              const r=operation.request;
+          +              const activity=await tx.call('buy_activity_read_v1',{auth,session_id:sid,after_sequence:r.afterSequence,limit:r.limit});
+          +              return {sid,reply:{status:200,body:decodeActivityBuy(activity,r)} as ApiReply};
+          +            }
+          +            return {sid,reply:null};
+          +          },executionStartedAt);
+          +          if(scoped.reply)return scoped.reply;
+          +          sessionId=scoped.sid;
+          +          scopedFinancialId=scoped.sid;
+          +        }
+                   const route = await withPolygonTransaction(this.pool, 'read',
+                     tx => resolveFinancialRoute(tx, auth, sessionId), executionStartedAt);
+                   if (route) {
+          @@ -137,7 +171,7 @@
+                   }
+                   if(operation.kind==='session') {
+                     const result=this.financialReadEnabled
+          -            ? await readCurrentFinancial(tx,auth,operation.sessionId)
+          +            ? await readCurrentFinancial(tx,auth,scopedFinancialId??operation.sessionId)
+                       : decodeSession(await tx.call('q04_session',{auth,session_id:operation.sessionId}),operation.sessionId);
+                     return {status:200,body:{...result,...navigation()}};
+                   }
+          --- a/apps/api/src/storage/transaction.ts
+          +++ b/apps/api/src/storage/transaction.ts
+          @@ -5,7 +5,7 @@
+           
+           const functions = ['current_identity', 'catalog_read', 'c04_save', 'c05_validate', 'c06_prepare',
+             'c06_finish', 'q03_draft', 'q04_session', 'buy_session_read_v1', 'buy_activity_read_v1', 'limitless_buy_read_v1', 'limitless_buy_read_v2', 'q05_command',
+          -  'pm_financial_route_v1', 'pm_routed_session_v1', 'pm_routed_activity_v1', 'pm_imported_state_v1', 'pm_imported_activity_v1'] as const;
+          +  'paper_session_venue_v1', 'pm_financial_route_v1', 'pm_routed_session_v1', 'pm_routed_activity_v1', 'pm_imported_state_v1', 'pm_imported_activity_v1'] as const;
+           export type PolygonFunction = typeof functions[number];
+           export type TransactionMode = 'read' | 'command';
+           export type RpcValue = Record<string, unknown> & {http: number};
+          --- a/apps/api/src/live-buy/reader.ts
+          +++ b/apps/api/src/live-buy/reader.ts
+          @@ -114,7 +114,7 @@
+             return readLimitlessFinancial(tx,auth,q04);
+           }
+           
+          -async function readLimitlessFinancial(tx:PolygonTransaction,auth:TrustedUserProof,q04:Record<string,any>):Promise<Record<string,any>> {
+          +export async function readLimitlessFinancial(tx:PolygonTransaction,auth:TrustedUserProof,q04:Record<string,any>):Promise<Record<string,any>> {
+             const summary=q04.session?.summary;
+             if(summary?.dataOrigin!=='public_api')return q04;
+             const sid=summary.sessionId as string;
+          CCT_VENUE_PATCH
+          (cd "$dir/kit/api" && git apply --check --whitespace=error "$dir/venue-read-scope.patch" && git apply --whitespace=error "$dir/venue-read-scope.patch")
+          cat > "$dir/kit/routing/paper-session-venue-v1.sql" <<'CCT_VENUE_SQL'
+          -- Candidate only. Apply to a disposable database first. No polymarket route references.
+          BEGIN;
+          CREATE FUNCTION polygon.paper_session_venue_v1(p jsonb)
+          RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE a jsonb; sid uuid; owner_id uuid; venue text;
+          BEGIN
+            IF polygon.exact_keys(p,ARRAY['auth','session_id']) IS DISTINCT FROM true
+               OR (p->'session_id'<>'null' AND polygon.uuid_text(p->>'session_id') IS DISTINCT FROM true)
+            THEN RETURN polygon.err('INVALID_REQUEST',400); END IF;
+            a := polygon.guard(p->'auth');
+            IF a->>'http' IS DISTINCT FROM '200' THEN RETURN a; END IF;
+            owner_id := (a->>'user_id')::uuid;
+            IF p->'session_id'='null' THEN
+              SELECT current_session_id INTO sid FROM polygon.user_session_slots WHERE user_id=owner_id;
+              IF sid IS NULL THEN RETURN jsonb_build_object('http',200,'sessionId',NULL,'venueCode',NULL); END IF;
+            ELSE sid:=(p->>'session_id')::uuid;
+            END IF;
+            SELECT v.code INTO venue FROM polygon.paper_sessions s JOIN polygon.venues v ON v.id=s.venue_id
+             WHERE s.id=sid AND s.user_id=owner_id;
+            IF venue IS NULL THEN
+              IF p->'session_id'='null' THEN RETURN polygon.err('RECORD_UNAVAILABLE'); END IF;
+              RETURN polygon.err('RESOURCE_NOT_FOUND',404);
+            END IF;
+            IF venue NOT IN ('polymarket','limitless') THEN RETURN polygon.err('RECORD_UNAVAILABLE'); END IF;
+            RETURN jsonb_build_object('http',200,'sessionId',sid,'venueCode',venue);
+          END $$;
+          REVOKE ALL ON FUNCTION polygon.paper_session_venue_v1(jsonb) FROM PUBLIC;
+          GRANT EXECUTE ON FUNCTION polygon.paper_session_venue_v1(jsonb) TO polygon_executor;
+          COMMIT;
+          CCT_VENUE_SQL
+
           curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
           printf '%s  %s\n' f52ec50e959d72d5c680d9731420b2661cd2a8070e94c7369b6ddfcd8b7278be node-v24.9.0-linux-x64.tar.xz | sha256sum -c
           tar -xf node-v24.9.0-linux-x64.tar.xz
@@ -959,6 +1096,67 @@ jobs:
               assert.equal(new Set(executed).size,2);
               console.log(JSON.stringify({checkpoint:'two_market_prep_serial_native',markets:2,parallelPreparation:true,nativeWritersMax:counter.max,
                 freshWrites:2,staleWrites:0,ackLostAfterCommitAndRecovered:1,duplicateExecutions:0,ownerHTTP:2,scope:'#324 stock core with synthetic scoped preparation, controlled ack loss'}));
+
+              phase='isolate owned Limitless reads during Polymarket route ACL loss';
+              const sqlRead=await owner.connect();
+              try{
+                await sqlRead.query('SET ROLE polygon_owner');
+                await sqlRead.query(await readFile(new URL('routing/paper-session-venue-v1.sql',root),'utf8'));
+                // Only this synthetic PostgreSQL runner gets the seeded Limitless snapshot.
+                // Its scope uses the real C06-owned venue RPC above, not fabricated credentials.
+                await sqlRead.query(`CREATE FUNCTION polygon.limitless_buy_read_v1(p jsonb) RETURNS jsonb
+                  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fixture$
+                  DECLARE v jsonb; sid uuid; m text:= '0x'||repeat('a',64);
+                  BEGIN
+                    v:=polygon.paper_session_venue_v1(p);
+                    IF v->>'http'<>'200' THEN RETURN v; END IF;
+                    IF v->>'venueCode' IS DISTINCT FROM 'limitless' THEN RETURN polygon.err('RESOURCE_NOT_FOUND',404); END IF;
+                    sid:=(v->>'sessionId')::uuid;
+                    RETURN jsonb_build_object('http',200,'schemaVersion','limitless-buy-snapshot-v1','sessionId',sid,'revision','2',
+                      'balance',jsonb_build_object('openingMicros','200000000','reservedMicros','0','availableMicros','190000000','debitedMicros','10000000'),
+                      'positions',jsonb_build_array(jsonb_build_object('marketId',m,'outcomeId','123','marketTitle','Synthetic market','outcomeTitle','Yes',
+                      'pendingQuantityMicros','0','confirmedQuantityMicros','20000000','confirmedCostMicros','10000000','confirmedFeeMicros','0')),
+                      'activity',jsonb_build_array(jsonb_build_object('marketId',m,'outcomeId','123','marketTitle','Synthetic market','outcomeTitle','Yes',
+                      'id','buy:'||repeat('b',64),'side','BUY','state','confirmed','quantityMicros','20000000','grossMicros','10000000',
+                      'feeMicros','0','debitMicros','10000000','at','2026-12-13T00:00:00.000Z','transactionHash','0x'||repeat('c',64))));
+                  END $fixture$;
+                  REVOKE ALL ON FUNCTION polygon.limitless_buy_read_v1(jsonb) FROM PUBLIC;
+                  GRANT EXECUTE ON FUNCTION polygon.limitless_buy_read_v1(jsonb) TO polygon_executor;`);
+              } finally{await sqlRead.query('RESET ROLE');sqlRead.release();}
+              const isolatedRead=paperHandler({origin,service:new PaperService({pool:apiPool,startEnabled:true,financialReadEnabled:true,
+                financialLedgers:ledgers,ownedVenueReadEnabled:true,calendar:{node:'24.9.0',icu:'77.1',tzdb:'2025b',temporalPolyfill:'0.5.1'},
+                cursor:{page(){throw new Error('not used')}}}),ingress:{mode:'direct-test'},readCredentialKey:()=>Buffer.from(process.env.USER_KEY,'hex')});
+              const llOwner=users[100], llId=customerSessions[100], pmOwner=users[0], pmId=customerSessions[0];
+              const pre=(await call(pmOwner,details(pmId),undefined,isolatedRead));
+              assert.equal(pre.status,200);
+              const scopeAcl=(await db.query("SELECT has_function_privilege('cct_synthetic_start_api','polygon.paper_session_venue_v1(jsonb)','EXECUTE') AS yes")).rows[0].yes;
+              assert.equal(scopeAcl,true);
+              await db.exec('REVOKE EXECUTE ON FUNCTION polygon.pm_financial_route_v1(jsonb) FROM polygon_executor');
+              try {
+                assert.equal((await db.query("SELECT has_function_privilege('cct_synthetic_start_api','polygon.pm_financial_route_v1(jsonb)','EXECUTE') AS yes")).rows[0].yes,false);
+                const oldLimitless=await call(llOwner,details(llId),undefined,read);
+                assert.equal(oldLimitless.status,503);
+                for(const url of [details(llId),current]){
+                  const ok=await call(llOwner,url,undefined,isolatedRead);
+                  assert.equal(ok.status,200,JSON.stringify({stage:'limitless independent read',reason:ok.body.reasonCode}));
+                  assert.equal(ok.body.session.summary.sessionId,llId);
+                  assert.equal(ok.body.limitlessBuy.balance.availableMicros,'190000000');
+                  assert.equal(ok.body.limitlessBuy.activity.length,1);
+                }
+                const stoppedPM=await call(pmOwner,details(pmId),undefined,isolatedRead);
+                assert.equal(stoppedPM.status,503);assert.ok(!('session' in stoppedPM.body));
+                const foreign=await call(pmOwner,details(llId),undefined,isolatedRead);
+                assert.equal(foreign.status,404);assert.ok(!('limitlessBuy' in foreign.body));
+                const other=await call(llOwner,details(pmId),undefined,isolatedRead);
+                assert.equal(other.status,404);
+              } finally {await db.exec('GRANT EXECUTE ON FUNCTION polygon.pm_financial_route_v1(jsonb) TO polygon_executor');}
+              const restored=await call(pmOwner,details(pmId),undefined,isolatedRead);
+              assert.equal(restored.status,200);
+              assert.deepEqual(restored.body.session.financial.freeCash,pre.body.session.financial.freeCash);
+              console.log(JSON.stringify({checkpoint:'owned_limitless_read_during_polymarket_route_failure',stockC06:true,
+                stockHttp:true,legacyLimitlessStatus:503,isolatedLimitlessStatus:200,LimitlessOwnReadModes:2,
+                stoppedPolymarketStatus:503,foreignDenied:2,healthyPolymarketRestored:true,
+                scope:'exact native C06 ownership and routed Polymarket; deliberately synthetic Limitless snapshot provider, no real /app'}));
 
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
