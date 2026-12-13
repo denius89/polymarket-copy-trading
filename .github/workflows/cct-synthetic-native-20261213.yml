@@ -55,7 +55,7 @@ jobs:
           cat > "$RUNNER_TEMP/cct-native/start-db.sh" <<'CCT_LAUNCHER'
           set -Eeuo pipefail
           dir="$RUNNER_TEMP/cct-native"
-          case "${CCT_INTEGRATED_VARIANT:-}" in stock|coalesced) ;; *) exit 64 ;; esac
+          case "${CCT_INTEGRATED_VARIANT:-}" in core|both) ;; *) exit 64 ;; esac
           socket="$dir/socket-$CCT_INTEGRATED_VARIANT"
           [[ "${CCT_SMOKE_SOCKET:-}" == "$socket" ]]
           install -d -m 0777 "$socket"
@@ -81,7 +81,7 @@ jobs:
           exit 1
           CCT_LAUNCHER
           bash -n "$RUNNER_TEMP/cct-native/start-db.sh"
-      - name: Compare stock and coalesced integrity on the collector-to-purchase path
+      - name: Compare core-only and composed validation consolidation
         run: |
           set -Eeuo pipefail
           umask 077
@@ -237,6 +237,87 @@ jobs:
           $replace$;
           COMMIT;
           CCT_SQL
+          cat > coalesced-composed-test.sql <<'CCT_COMPOSED'
+          -- Only for the new disposable integrated benchmark. Retains the complete
+          -- stock session_valid and command_valid checks once per touched scope.
+          BEGIN;
+          SET LOCAL search_path=pg_catalog;
+          DO $gate$
+          DECLARE r record;
+          BEGIN
+           IF current_database()<>'pilot_trial_integrated_coalesced'
+              OR inet_server_addr() IS NOT NULL OR current_setting('listen_addresses')<>''
+              OR EXISTS (SELECT FROM live_buy_core.scopes)
+              OR to_regclass('live_buy_core.validation_dirty') IS NULL
+           THEN RAISE EXCEPTION 'Expected the isolated combined-validation benchmark'; END IF;
+           FOR r IN SELECT * FROM (VALUES
+             ('polygon_buy.session_valid(uuid)','1dde118e8d77c9975409e75a132044e89bc3708b3e64fec56c751da28dc76d6f'),
+             ('polygon_buy.command_valid(uuid)','c7cbab34c70b73c6e017c9466535593f4ee3dff02384099e376442e469eb1453'),
+             ('polygon_buy.enforce()','c0321aa23a4a675898d974f0eb0f28d36c7a87d5076cb04bafbc7cf53525280c')
+           ) AS x(signature,body_sha)
+           LOOP
+            IF (SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') FROM pg_proc WHERE oid=to_regprocedure(r.signature))
+               IS DISTINCT FROM r.body_sha THEN RAISE EXCEPTION 'Unexpected composed graph contract'; END IF;
+           END LOOP;
+           IF (SELECT array_agg(n.nspname::text||'.'||c.relname::text ORDER BY n.nspname,c.relname)
+            FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE t.tgname='complete_composed' AND t.tgfoid='polygon_buy.enforce()'::regprocedure
+              AND t.tgdeferrable AND t.tginitdeferred AND t.tgenabled='O')
+           IS DISTINCT FROM ARRAY['live_buy_core.audit','live_buy_core.executions','live_buy_core.fills','live_buy_core.heads',
+           'live_buy_core.intents','live_buy_core.journal_entries','live_buy_core.lots','live_buy_core.outbox',
+           'live_buy_core.positions','live_buy_core.receipts','live_buy_core.reservation_events','live_buy_core.scopes',
+           'live_buy_core.snapshots','polygon_buy.bindings','polygon_buy.commands','polygon_buy.snapshot_links']
+           THEN RAISE EXCEPTION 'Unexpected composed trigger coverage'; END IF;
+          END
+          $gate$;
+
+          CREATE TABLE polygon_buy.composed_dirty(tx xid8 NOT NULL, session_id uuid NOT NULL,PRIMARY KEY(tx,session_id));
+          REVOKE ALL ON TABLE polygon_buy.composed_dirty FROM PUBLIC,polygon_executor;
+          CREATE FUNCTION polygon_buy.register_composed_dirty()
+          RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          DECLARE x xid8:=pg_current_xact_id();
+          BEGIN
+           IF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.session_id IS DISTINCT FROM NEW.session_id) THEN
+            INSERT INTO polygon_buy.composed_dirty VALUES(x,OLD.session_id) ON CONFLICT DO NOTHING;
+           END IF;
+           IF TG_OP<>'DELETE' THEN
+            INSERT INTO polygon_buy.composed_dirty VALUES(x,NEW.session_id) ON CONFLICT DO NOTHING;
+           END IF;
+           RETURN NULL;
+          END
+          $fn$;
+          CREATE FUNCTION polygon_buy.validate_composed_dirty()
+          RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          BEGIN
+           IF NEW.tx IS DISTINCT FROM pg_current_xact_id_if_assigned()
+           OR polygon_buy.session_valid(NEW.session_id) IS DISTINCT FROM true
+           OR polygon_buy.command_valid(NEW.session_id) IS DISTINCT FROM true
+           THEN RAISE EXCEPTION 'incomplete composed financial state' USING ERRCODE='23514'; END IF;
+           DELETE FROM polygon_buy.composed_dirty WHERE (tx,session_id)=(NEW.tx,NEW.session_id);
+           RETURN NULL;
+          END
+          $fn$;
+          REVOKE ALL ON FUNCTION polygon_buy.register_composed_dirty(),polygon_buy.validate_composed_dirty() FROM PUBLIC,polygon_executor;
+          CREATE CONSTRAINT TRIGGER complete_composed AFTER INSERT ON polygon_buy.composed_dirty
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION polygon_buy.validate_composed_dirty();
+          DO $replace$
+          DECLARE schema_name text;n text;
+          BEGIN
+           FOR schema_name,n IN SELECT * FROM (VALUES
+           ('live_buy_core','scopes'),('live_buy_core','heads'),('live_buy_core','snapshots'),('live_buy_core','positions'),
+           ('live_buy_core','intents'),('live_buy_core','executions'),('live_buy_core','fills'),('live_buy_core','lots'),
+           ('live_buy_core','reservation_events'),('live_buy_core','journal_entries'),('live_buy_core','receipts'),
+           ('live_buy_core','audit'),('live_buy_core','outbox'),('polygon_buy','bindings'),('polygon_buy','commands'),
+           ('polygon_buy','snapshot_links')) AS t(schema_name,table_name)
+           LOOP
+            EXECUTE format('DROP TRIGGER complete_composed ON %I.%I',schema_name,n);
+            EXECUTE format('CREATE TRIGGER mark_composed_graph AFTER INSERT OR UPDATE OR DELETE ON %I.%I
+                 FOR EACH ROW EXECUTE FUNCTION polygon_buy.register_composed_dirty()',schema_name,n);
+           END LOOP;
+          END
+          $replace$;
+          COMMIT;
+          CCT_COMPOSED
           cat > cct-native-smoke.mjs <<'CCT_TEST'
           import {readFile,writeFile} from 'node:fs/promises';import {pathToFileURL,fileURLToPath} from 'node:url';import {randomUUID,createHash} from 'node:crypto';import assert from 'node:assert/strict';
           import {baseline,loadLive,loadSource,start} from './fixture/baseline.mjs';
@@ -249,7 +330,7 @@ jobs:
           assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket-'+process.env.CCT_INTEGRATED_VARIANT);
           assert.equal(container,'cct-synthetic-native-pg');
           const variant=process.env.CCT_INTEGRATED_VARIANT;
-          const database=new Map([['stock','pilot_trial_integrated_stock'],['coalesced','pilot_trial_integrated_coalesced']]).get(variant);
+          const database=new Map([['core','pilot_trial_integrated_coalesced'],['both','pilot_trial_integrated_coalesced']]).get(variant);
           assert.ok(database);
           const config={host:socket,database,user:'postgres',port:5432,connectionTimeoutMillis:1500};
           const control=new pg.Client({...config,database:'pilot_trial_local'});
@@ -311,10 +392,11 @@ jobs:
            for(const f of ['core/001-core.sql','core/002-state.sql','core/003-write.sql','core/004-integrity.sql','010-bindings.sql']){let sql=await readFile(new URL(f,import.meta.url),'utf8');sql=sql.replace(/^CREATE SCHEMA .*;$/mg,'');await db.exec(sql)}
            await db.exec('RESET ROLE');await loadSource(db,new URL('009-catalog-operator.sql',import.meta.url));await db.exec('SET LOCAL ROLE polygon_owner');
            for(const f of ['011-projection.sql','012-writes-reads.sql','013-activity.sql','014-integrity-reads.sql'])await loadSource(db,new URL(f,import.meta.url));await db.exec('COMMIT');
-           if(variant==='coalesced'){
+           {
              phase='install synthetic coalesced graph validator';
              await db.exec('SET ROLE polygon_owner');
              await loadSource(db,new URL('coalesced-integrated-test.sql',import.meta.url));
+             if(variant==='both')await loadSource(db,new URL('coalesced-composed-test.sql',import.meta.url));
              await db.exec('RESET ROLE');
            }
 
@@ -323,6 +405,17 @@ jobs:
            outputs.noGrant=(await db.query("SELECT has_function_privilege($1,'polygon.live_buy_reserve_v1(jsonb)','EXECUTE') allowed",[u.writer])).rows[0];assert.equal(outputs.noGrant.allowed,false);
            // Synthetic test role assignment only, after proving the delivered default is closed.
            await db.exec(`GRANT EXECUTE ON FUNCTION polygon.live_buy_reserve_v1(jsonb),polygon.live_buy_settle_v1(jsonb),polygon.live_buy_lookup_v1(jsonb) TO ${u.writer}`);
+           phase='composed validator negative control after early check';
+           await db.exec('BEGIN ISOLATION LEVEL SERIALIZABLE');
+           try{
+             await db.exec('SET CONSTRAINTS polygon_buy.complete_composed IMMEDIATE');
+             await db.exec('SET CONSTRAINTS polygon_buy.complete_composed DEFERRED');
+             await db.query('INSERT INTO polygon_buy.snapshot_links VALUES ($1,1,$2,$3)',[sid,randomUUID(),randomUUID()]);
+             await assert.rejects(db.exec('SET CONSTRAINTS polygon_buy.complete_composed IMMEDIATE'),
+               e=>e.code==='23514'&&e.message==='incomplete composed financial state');
+           }finally{await db.exec('ROLLBACK');}
+           assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM polygon_buy.snapshot_links WHERE session_id=$1',[sid])).rows,[{n:0}]);
+           checks.push('composed check refuses a malformed link even after early validation');
            phase='resume composed';await worker('live_activity_resume',resume());
            const setting=(await db.query('SELECT current_settings_revision_id AS id FROM polygon.paper_sessions WHERE id=$1',[sid])).rows[0].id;
            const req={commandId:randomUUID(),intentId:randomUUID(),observationId:randomUUID(),expectedVersion:'1',conditionId:binding.conditionId,tokenId:'123',sizingRevisionId:setting,admissionRevisionId:setting,evidenceRef:'synthetic-only-not-market-evidence',desiredNotional:q(10),fullQuantity:q(20),quantityStep:q(1),priceCap:q(1,2),feeCashBound:q(1,5),delayMs:'0'};
@@ -396,8 +489,9 @@ jobs:
            const activityAfter=await getActivity();assert.equal(activityAfter.status,200);
            assert.deepEqual(activityAfter.body.items,activity.body.items);
           assert.equal(reopened.financial.positions.length,1);
-           if(variant==='coalesced'){
+           {
              assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty')).rows,[{n:0}]);
+             if(variant==='both')assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM polygon_buy.composed_dirty')).rows,[{n:0}]);
            }
            checks.push('same settle result, snapshot and balance after native PostgreSQL container restart and exact replay');
            await afterPool.end();
@@ -405,7 +499,7 @@ jobs:
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,phase}));process.exitCode=1; await db.close(); process.exit(1)}finally{await db.close()}
           CCT_TEST
           "$node" --check ./cct-native-smoke.mjs
-          for variant in stock coalesced; do
+          for variant in core both; do
             export CCT_INTEGRATED_VARIANT="$variant"
             export CCT_SMOKE_SOCKET="$dir/socket-$variant"
             bash "$dir/start-db.sh"
