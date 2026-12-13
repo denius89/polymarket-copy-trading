@@ -17,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         batch: [5]
+        receipt_readback: [inline, deferred]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -26,6 +27,7 @@ jobs:
       CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
       CCT_CORE_VARIANT: coalesced
       CCT_BATCH_SIZE: ${{ matrix.batch }}
+      CCT_RECEIPT_READBACK: ${{ matrix.receipt_readback }}
       PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
       DB_CONTAINER: cct-synthetic-native-pg
       GIT_TERMINAL_PROMPT: '0'
@@ -738,6 +740,9 @@ jobs:
               const samples=[],holdBoundaries=[],batchStats=[];
               const batchSize=Number(process.env.CCT_BATCH_SIZE);
               assert.ok(batchSize===1||batchSize===5);
+              const receiptReadback=process.env.CCT_RECEIPT_READBACK;
+              assert.ok(receiptReadback==='inline'||receiptReadback==='deferred');
+              const receiptReadMs=[];
               const delayMs=ms=>new Promise(r=>setTimeout(r,ms));
               function singleWriterQueue(ledger,{loseAcknowledgement=false}={}){
                 const queue=[]; let busy=false;
@@ -746,6 +751,7 @@ jobs:
                   busy=true;
                   setImmediate(async()=>{
                     const group=queue.splice(0,batchSize),started=performance.now();
+                    for(const member of group)member.timing.queueWait=started-member.queuedAt;
                     const expires=Math.min(...group.map(x=>x.expires));
                     try{
                       if(Date.now()+finalSlack>=expires)throw new Error('FIXTURE_RETRY_DEADLINE');
@@ -770,7 +776,7 @@ jobs:
                     finally{busy=false;drain();}
                   });
                 }
-                return (expires,run)=>new Promise((resolve,reject)=>{queue.push({expires,run,resolve,reject});drain();});
+                return (expires,run,timing={})=>new Promise((resolve,reject)=>{queue.push({expires,run,resolve,reject,timing,queuedAt:performance.now()});drain();});
               }
               for(const route of storedRoutes){
                 const t=exactTargets.get(route.session_id);
@@ -826,11 +832,14 @@ jobs:
                       const stored=(await connection.query('SELECT live_buy_core.settle($1,$2) AS reply',[d.sessionId,settle])).rows[0].reply;
                       sample.settle=performance.now()-stageStart;
                       return [settle,stored];
-                    });
+                    },sample);
                     sample.transaction=performance.now()-txTime;
                     plans.set(d.sessionId,{settle,stored,ledger});
+                    if(receiptReadback==='deferred')return {sessionId:d.sessionId,settleId:t.settleId,ledgerId:assignedLedger,signalAt,sourceAt:t.sourceAtMs};
+                    const readStarted=performance.now();
                     const row=(await ledger.query("SELECT id,ceil(extract(epoch FROM pg_xact_commit_timestamp(xmin))*1000)::bigint AS ms FROM live_buy_core.executions WHERE session_id=$1 AND command_id=$2",[d.sessionId,t.settleId])).rows[0];
                     assert.ok(row?.id&&row.ms);
+                    receiptReadMs.push(performance.now()-readStarted);
                     return {execution:row.id,fromSignalMs:Number(row.ms)-signalAt,bookAgeMs:Number(row.ms)-t.sourceAtMs};
                   },
                 });
@@ -841,13 +850,37 @@ jobs:
                 cohort:x.value.index,committed:x.value.result.filter(v=>v.status==='fulfilled').length,
                 refused:x.value.result.filter(v=>v.status==='rejected').map(v=>({code:v.reason?.code??null,message:v.reason?.message?.slice(0,90)})).slice(0,4)
               }:{cohort:null,committed:0,refused:[{code:x.reason?.code??null,message:x.reason?.message?.slice(0,90)}]});
-              const values=timed.flatMap(x=>x.status==='fulfilled'?x.value.result.filter(z=>z.status==='fulfilled').map(z=>z.value):[]);
+              const admitted=timed.flatMap(x=>x.status==='fulfilled'?x.value.result.filter(z=>z.status==='fulfilled').map(z=>z.value):[]);
+              let values=admitted;
+              if(receiptReadback==='deferred'){
+                values=[];
+                // Only verify after writers returned; these reads are not authorizations.
+                for(const [id,pool] of provisionPools){
+                  const members=admitted.filter(t=>t.ledgerId===id);
+                  if(!members.length)continue;
+                  const verifyAt=performance.now();
+                  const rows=(await pool.query(`SELECT e.session_id, e.command_id,e.id,
+                    ceil(extract(epoch FROM pg_xact_commit_timestamp(e.xmin))*1000)::bigint AS ms
+                    FROM unnest($1::uuid[],$2::uuid[]) AS v(sid,cid)
+                    JOIN live_buy_core.executions e ON (e.session_id,e.command_id)=(v.sid,v.cid)`,
+                    [members.map(t=>t.sessionId),members.map(t=>t.settleId)])).rows;
+                  receiptReadMs.push(performance.now()-verifyAt);
+                  assert.equal(rows.length,members.length);
+                  const index=new Map(members.map(t=>[t.sessionId,t]));
+                  for(const row of rows){
+                    const t=index.get(row.session_id);
+                    assert.ok(t&&row.command_id===t.settleId&&row.id&&row.ms);
+                    values.push({execution:row.id,fromSignalMs:Number(row.ms)-t.signalAt,bookAgeMs:Number(row.ms)-t.sourceAt});
+                  }
+                }
+              }
+              assert.equal(new Set(values.map(v=>v.execution)).size,values.length);
               const allStored=await Promise.all([...provisionPools.values()].map(async l=>
                 (await l.query("SELECT count(*)::int AS n FROM live_buy_core.executions WHERE version=5")).rows[0].n));
               const summarize=k=>values.length?Math.max(...values.map(v=>v[k])):null;
               const pct=(rows,p)=>{const a=rows.filter(v=>Number.isFinite(v)).sort((a,b)=>a-b);return a.length?Math.round(a[Math.min(a.length-1,Math.ceil(p*a.length)-1)]*10)/10:null;};
-              const phaseTiming=Object.fromEntries(['reserve','settle','integrity','transaction'].map(k=>[k,{p50:pct(samples.map(v=>v[k]),0.5),p95:pct(samples.map(v=>v[k]),0.95),n:samples.filter(v=>Number.isFinite(v[k])).length}]));
-              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,batchSize,syntheticBookAgeOffsetMs:150,syntheticHoldDelayMs:75,committedSqlTransactions:batchStats.length,checkMsPerCommittedTransactionP95:pct(batchStats.map(v=>v.checkMs),0.95),commitTxP95:pct(batchStats.map(v=>v.elapsed),0.95),holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
+              const phaseTiming=Object.fromEntries(['reserve','settle','integrity','queueWait','transaction'].map(k=>[k,{p50:pct(samples.map(v=>v[k]),0.5),p95:pct(samples.map(v=>v[k]),0.95),n:samples.filter(v=>Number.isFinite(v[k])).length}]));
+              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,batchSize,receiptReadback,readbackQueries:receiptReadMs.length,readbackP95Ms:pct(receiptReadMs,0.95),syntheticBookAgeOffsetMs:150,syntheticHoldDelayMs:75,committedSqlTransactions:batchStats.length,checkMsPerCommittedTransactionP95:pct(batchStats.map(v=>v.checkMs),0.95),commitTxP95:pct(batchStats.map(v=>v.elapsed),0.95),holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
                 observedCommits:values.length,maxFromSignalMs:summarize('fromSignalMs'),maxBookAgeMs:summarize('bookAgeMs'),
                 scope:'native core transaction timestamps, fixture quotes and guards, not stock broker or production'}));
               assert.ok(values.length>0&&values.length<=100);
