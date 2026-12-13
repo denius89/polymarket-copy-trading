@@ -58,7 +58,7 @@ jobs:
           s=p.read_text()
           token='for(let n=0;n<2;n++)'
           assert s.count(token)==1
-          p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<4;n++)'))
+          p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<102;n++)'))
           CCT_SEED
 
           curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
@@ -92,7 +92,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Verify stock routed reads following exact C06 and synthetic purchases
+      - name: Verify the stock routed provisioning window with 50+50 synthetic accounts
         run: |
           set -Eeuo pipefail
           umask 077
@@ -134,7 +134,7 @@ jobs:
             const sql=(folder,file)=>loadSource(db,new URL(folder+'/'+file,root));
             phase='seed C06 credentials and explicitly isolated venue catalog';
             const users=await baseline(db);
-            assert.equal(users.length,4);
+            assert.equal(users.length,102);
             await db.exec(`CREATE SCHEMA polygon_live AUTHORIZATION polygon_owner;
               CREATE TEMP TABLE live_install_input(database_name text,run_id uuid,provenance jsonb);
               INSERT INTO live_install_input VALUES(current_database(),gen_random_uuid(),'{}');
@@ -184,8 +184,8 @@ jobs:
             await db.exec(`ALTER TABLE polygon.catalog_sources ADD CONSTRAINT fixture_catalog_scope CHECK (
               (${clauses}) OR (id NOT IN (${ids}) AND data_origin='synthetic'))`);
             for(const [i,user] of users.entries()){
-              if(i===3)continue; // deliberately not allowed any public test source
-              const t=seedProfiles[i===2?2:i%2];
+              if(i===101)continue; // deliberately not allowed any public test source
+              const t=seedProfiles[i===100?2:i%2];
               await db.query('INSERT INTO polygon_live.fixture_owners VALUES($1,$2)',[user.uid,t.sourceId]);
               await db.query('INSERT INTO polygon.scope_sources SELECT id,$1 FROM polygon.read_scopes WHERE user_id=$2',[t.sourceId,user.uid]);
             }
@@ -220,7 +220,7 @@ jobs:
             const review=(user,d)=>call(user,'/api/demo/validate',{requestSchemaVersion:'v1',draftId:d.body.receipt.result.draftId,
               expectedDraftVersion:d.body.receipt.result.draftVersion,proposedTimezone:'Europe/Warsaw'});
             phase='wrong trader rejected without a session';
-            for(const [user,target] of [[users[0],seedProfiles[1]],[users[3],seedProfiles[0]]]){
+            for(const [user,target] of [[users[0],seedProfiles[1]],[users[101],seedProfiles[0]]]){
               const d=await draft(user,target);
               if(d.status===201){ const v=await review(user,d);assert.equal(v.body.review?.allowedToStart??false,false); }
               else assert.ok([403,404,409].includes(d.status),JSON.stringify({code:d.body.reasonCode,status:d.status}));
@@ -229,8 +229,8 @@ jobs:
             phase='authenticated C06 for all approved accounts';
             const started=performance.now();
             const customerSessions=[];
-            for(const [i,user] of users.slice(0,3).entries()){
-              const t=seedProfiles[i===2?2:i%2];
+            for(const [i,user] of users.slice(0,101).entries()){
+              const t=seedProfiles[i===100?2:i%2];
               const d=await draft(user,t);assert.equal(d.status,201,JSON.stringify({stage:'draft',code:d.body.reasonCode,status:d.status}));
               const v=await review(user,d);assert.equal(v.status,200);assert.equal(v.body.review.allowedToStart,true);
               const command={requestSchemaVersion:'v1',clientCommandId:randomUUID(),reviewId:v.body.review.reviewId,
@@ -244,10 +244,10 @@ jobs:
               assert.ok(idPatterns.test(sessionId));customerSessions.push(sessionId);
             }
             const startMs=Math.round(performance.now()-started);
-            assert.equal(new Set(customerSessions).size,3);
+            assert.equal(new Set(customerSessions).size,101);
             const mismatch=await call(users[0],`/api/sessions/${customerSessions[1]}?requestSchemaVersion=v1`);assert.equal(mismatch.status,404);
-            const own=await call(users[2],'/api/sessions/current?requestSchemaVersion=v1');
-            assert.equal(own.status,200);assert.equal(own.body.session.summary.sessionId,customerSessions[2]);
+            const own=await call(users[100],'/api/sessions/current?requestSchemaVersion=v1');
+            assert.equal(own.status,200);assert.equal(own.body.session.summary.sessionId,customerSessions[100]);
             phase='install exact isolated routing and activation contracts';
             const nativeActivity = await owner.connect();
             try {
@@ -263,11 +263,14 @@ jobs:
               await sql('delivery',name);
             for(const name of ['registry.sql','c06.sql','export-c06-finance.sql']) await sql('routing',name);
 
-            const observed=(await db.query('SELECT demo_delivery.consume_ready_demo_sessions() AS result')).rows[0].result;
-            assert.equal(observed.activationRequests,3);
-            const candidates=(await db.query("SELECT * FROM demo_delivery.pending_demo_assignments('polymarket')")).rows;
-            assert.equal(candidates.length,2);
-            assert.deepEqual(new Set(candidates.map(x=>x.session_id)),new Set(customerSessions.slice(0,2)));
+            const polls=[];
+            for(let i=0;i<3;i++)polls.push((await db.query('SELECT demo_delivery.consume_ready_demo_sessions() AS result')).rows[0].result);
+            assert.equal(polls.reduce((sum,r)=>sum+r.activationRequests,0),101);
+            const firstWindow=(await db.query("SELECT * FROM demo_delivery.pending_demo_assignments('polymarket')")).rows;
+            assert.equal(firstWindow.length,16);
+            assert.equal((await db.query("SELECT count(*)::int AS n FROM demo_delivery.start_receipts WHERE venue='polymarket'")).rows[0].n,100);
+            const candidates=seedProfiles.slice(0,2).map(p=>firstWindow.find(t=>t.wallet===p.wallet));
+            assert.ok(candidates.every(Boolean),'Mixed first provisioning window required');
             assert.equal(candidates.every(x=>x.request_id && x.run_id && x.owner_id),true);
             const {provisionC06}=await import('../routing/provision-c06.mjs');
             const {inLedgerTransaction}=await import('../routing/with-ledger.mjs');
@@ -360,9 +363,27 @@ jobs:
                 const relog=await call(actor,current,undefined,make(ledgers));
                 assert.deepEqual(relog.body.session.financial,post.body.session.financial);
               }
-              const ll=await withPolygonTransaction(apiPool,'read',tx=>resolveFinancialRoute(tx,users[2].auth,customerSessions[2]));
+              const ll=await withPolygonTransaction(apiPool,'read',tx=>resolveFinancialRoute(tx,users[100].auth,customerSessions[100]));
               assert.equal(ll,null);
               assert.equal((await db.query("SELECT count(*)::int AS n FROM pm_route.sessions")).rows[0].n,2);
+              phase='attempt to drain first provisioning window before later accounts';
+              for(const t of firstWindow){
+                const target=candidates.find(c=>c.wallet===t.wallet);
+                assert.ok(target);
+                const assigned=await inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[t.request_id,target.ledgerId]));
+                assert.equal(assigned.rows[0].id,target.ledgerId);
+                const imported=await provisionC06(owner,provisionPools,t.request_id);
+                assert.equal(imported.sessionId,t.session_id);
+              }
+              const firstIds=new Set(firstWindow.map(t=>t.request_id));
+              const returned=(await db.query("SELECT request_id FROM demo_delivery.pending_demo_assignments('polymarket')")).rows;
+              assert.deepEqual(returned.map(t=>t.request_id),firstWindow.map(t=>t.request_id));
+              const rest=(await db.query("SELECT outbox_id,wallet FROM demo_delivery.start_receipts WHERE venue='polymarket' ORDER BY outbox_id")).rows.filter(t=>!firstIds.has(t.outbox_id));
+              assert.equal(rest.length,84);
+              const blocked=rest[0],target=candidates.find(t=>t.wallet===blocked.wallet);
+              await assert.rejects(inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[blocked.outbox_id,target.ledgerId])),e=>e.code==='55000'&&e.message==='Polymarket C06 is not pending provisioning');
+              assert.equal((await db.query("SELECT count(*)::int AS n FROM pm_route.exported_c06")).rows[0].n,16);
+              console.log(JSON.stringify({checkpoint:'provisioning_window_reproduced',C06Polymarket:100,traders:2,imported:16,returnedAlreadyImported:16,secondPageReachable:false,beyondWindow:84,unchangedLimitless:true}));
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
               await Promise.all([...provisionPools.values(),...ledgers.values()].map(p=>p.end()));
