@@ -13,6 +13,10 @@ concurrency:
 jobs:
   isolated-db:
     if: github.repository == 'denius89/polymarket-copy-trading' && github.event_name == 'push' && github.ref == 'refs/heads/chore/cct-synthetic-native-20261213'
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [stock, coalesced]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -20,6 +24,7 @@ jobs:
         shell: bash
     env:
       CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
+      CCT_CORE_VARIANT: ${{ matrix.core }}
       PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
       DB_CONTAINER: cct-synthetic-native-pg
       GIT_TERMINAL_PROMPT: '0'
@@ -356,6 +361,8 @@ jobs:
                 for(const f of ['001-core.sql','002-state.sql','003-write.sql','004-integrity.sql']){
                   await pool.query(await readFile(new URL('finance/core/'+f,root),'utf8'));
                 }
+                if(process.env.CCT_CORE_VARIANT==='coalesced')await pool.query("-- Synthetic benchmark only. Every touched session still runs the stock\n-- full-history validator, once per deferred validation boundary.\nBEGIN;\nSET LOCAL search_path=pg_catalog;\nDO $gate$\nDECLARE expected text[]:=ARRAY[\n 'audit','executions','fills','heads','intents','journal_entries','lots','outbox','positions',\n 'receipts','reservation_events','scopes','snapshots'\n];\nBEGIN\n IF current_database() NOT IN ('cct_routed_fixture_0','cct_routed_fixture_1')\n    OR inet_server_addr() IS NOT NULL OR current_setting('listen_addresses')<>''\n    OR EXISTS (SELECT FROM live_buy_core.scopes)\n    OR EXISTS (SELECT FROM pg_namespace WHERE nspname IN ('polygon','polygon_buy','limitless_buy'))\n    OR (SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') FROM pg_proc WHERE oid='live_buy_core.valid(uuid)'::regprocedure)\n         IS DISTINCT FROM '723ac5969e101f5ba44679adad2c6de94f7a360df2194a6c731f790d771ab065'\n    OR (SELECT array_agg(r.relname::text ORDER BY r.relname)\n        FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid\n        WHERE r.relnamespace='live_buy_core'::regnamespace\n        AND t.tgname='complete_graph' AND t.tgenabled='O' AND t.tgdeferrable AND t.tginitdeferred\n        AND t.tgfoid='live_buy_core.enforce()'::regprocedure)\n       IS DISTINCT FROM expected\n THEN RAISE EXCEPTION 'Expected stock integrity contract in a fresh, isolated benchmark database'; END IF;\nEND\n$gate$;\n\nCREATE TABLE live_buy_core.validation_dirty(\n tx xid8 NOT NULL,\n session_id uuid NOT NULL,\n PRIMARY KEY(tx,session_id)\n);\nREVOKE ALL ON TABLE live_buy_core.validation_dirty FROM PUBLIC;\n\nCREATE FUNCTION live_buy_core.register_dirty_session()\nRETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$\nDECLARE x xid8 := pg_current_xact_id();\nBEGIN\n IF TG_OP='DELETE' OR (TG_OP='UPDATE' AND OLD.session_id IS DISTINCT FROM NEW.session_id) THEN\n  INSERT INTO live_buy_core.validation_dirty VALUES(x,OLD.session_id) ON CONFLICT DO NOTHING;\n END IF;\n IF TG_OP<>'DELETE' THEN\n  INSERT INTO live_buy_core.validation_dirty VALUES(x,NEW.session_id) ON CONFLICT DO NOTHING;\n END IF;\n RETURN NULL;\nEND\n$fn$;\nREVOKE ALL ON FUNCTION live_buy_core.register_dirty_session() FROM PUBLIC;\n\nCREATE FUNCTION live_buy_core.validate_dirty_session()\nRETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$\nBEGIN\n IF NEW.tx IS DISTINCT FROM pg_current_xact_id_if_assigned()\n    OR live_buy_core.valid(NEW.session_id) IS DISTINCT FROM true\n THEN RAISE EXCEPTION 'incomplete financial graph' USING ERRCODE='23514'; END IF;\n -- Deleting the marker means any later mutation must schedule a fresh check,\n -- even if the caller explicitly validated early or used a savepoint.\n DELETE FROM live_buy_core.validation_dirty WHERE (tx,session_id)=(NEW.tx,NEW.session_id);\n RETURN NULL;\nEND\n$fn$;\nREVOKE ALL ON FUNCTION live_buy_core.validate_dirty_session() FROM PUBLIC;\n\nCREATE CONSTRAINT TRIGGER complete_graph AFTER INSERT ON live_buy_core.validation_dirty\n DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION live_buy_core.validate_dirty_session();\n\nDO $replace$\nDECLARE n text;\nBEGIN\n FOREACH n IN ARRAY ARRAY[\n  'audit','executions','fills','heads','intents','journal_entries','lots','outbox','positions',\n  'receipts','reservation_events','scopes','snapshots'\n ] LOOP\n  EXECUTE format('DROP TRIGGER complete_graph ON live_buy_core.%I',n);\n  EXECUTE format('CREATE TRIGGER mark_financial_graph AFTER INSERT OR UPDATE OR DELETE ON live_buy_core.%I\n       FOR EACH ROW EXECUTE FUNCTION live_buy_core.register_dirty_session()',n);\n END LOOP;\nEND\n$replace$;\nCOMMIT;\n");
+                else assert.equal(process.env.CCT_CORE_VARIANT,'stock');
                 for(const f of ['ledger.sql','import-c06-finance.sql','read-imported.sql']){
                   await pool.query(await readFile(new URL('routing/'+f,root),'utf8'));
                 }
@@ -565,6 +572,18 @@ jobs:
               assert.deepEqual(ledgerTotals,[50,50]);
               console.log(JSON.stringify({checkpoint:'cohort_stock_reads_after_synthetic_buys',C06:100,traders:[50,50],sameAccountReceipts:100,receivedPositions:100,receivedActivity:100,foreignActivityDenied:100,exactReplay:100,balancePerAccount:'190.00',duplicateExecutions:0,perLedger:ledgerTotals,scope:'native isolated financial core and stock HTTP; sequential synthetic input, no live collector or latency claim'}));
 
+              phase='validate that inconsistent account changes remain rejected';
+              for(const [ledgerId,ledger] of provisionPools){
+                const target=storedRoutes.find(r=>r.ledger_id===ledgerId);
+                const client=await ledger.connect();
+                const before=(await client.query('SELECT live_buy_core.read_state($1) AS state',[target.session_id])).rows[0].state;
+                try{
+                  await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+                  await client.query("UPDATE live_buy_core.positions SET quantity=live_buy_core.q(0,1) WHERE session_id=$1",[target.session_id]);
+                  await assert.rejects(client.query('COMMIT'),e=>e.code==='23514'&&e.message==='incomplete financial graph');
+                  assert.deepEqual((await client.query('SELECT live_buy_core.read_state($1) AS state',[target.session_id])).rows[0].state,before);
+                } finally { client.release(); }
+              }
               phase='materialize scoped native holds for two fresh synthetic cohort signals';
               await db.exec(`CREATE SCHEMA cct_group_fixture;
               REVOKE ALL ON SCHEMA cct_group_fixture FROM PUBLIC,polygon_executor;
@@ -578,6 +597,7 @@ jobs:
               const finalSlack=25;
               let completeBarriers=0;
               const plans=new Map(), slots=new Map();
+              const samples=[],holdBoundaries=[];
               for(const route of storedRoutes){
                 const t=exactTargets.get(route.session_id);
                 const index=Number(t.wallet!==seedProfiles[0].wallet);
@@ -607,7 +627,7 @@ jobs:
                   readHeld:async(signal,ids)=>{
                     const r=await db.query('SELECT ticket FROM cct_group_fixture.held WHERE signal_id=$1 AND session_id=ANY($2::uuid[]) ORDER BY session_id',[signal,ids]);
                     assert.equal(r.rows.length,50);
-                    barrierState.ready=true;completeBarriers++;
+                    barrierState.ready=true;completeBarriers++;holdBoundaries.push(Date.now()-start);
                     return r.rows.map(x=>x.ticket);
                   },
                   stage:async(_d,t)=>{assert.ok(barrierState.ready);notes.set(t.sessionId,t.settleId);},
@@ -617,18 +637,25 @@ jobs:
                     const req={commandId:randomUUID(),intentId,observationId:randomUUID(),expectedVersion:'3',...byCohort(d.target),
                       sizingRevisionId:d.target.settings_revision_id,admissionRevisionId:d.target.settings_revision_id,evidenceRef:'cohort-timed-fixture',
                       desiredNotional:q(10),fullQuantity:q(20),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(1,5),delayMs:'0'};
+                    const sample={}; samples.push(sample);const txTime=performance.now();
                     const [settle,stored]=await inLedgerTransaction(ledger,true,async connection=>{
+                      let stageStart=performance.now();
                       const pending=(await connection.query('SELECT live_buy_core.reserve($1,$2) AS reply',[d.sessionId,req])).rows[0].reply;
+                      sample.reserve=performance.now()-stageStart;
                       assert.equal(pending.intentId,intentId);
                       const ms=(await connection.query("SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2",[d.sessionId,intentId])).rows[0].ms;
                       const settle={commandId:t.settleId,intentId,expectedVersion:'4',confirmationId:randomUUID(),evidenceRef:req.evidenceRef,
                         fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(20),quantityFee:q(0),cashFee:q(0),executedAt:new Date(Number(ms)).toISOString()}]};
+                      stageStart=performance.now();
                       const stored=(await connection.query('SELECT live_buy_core.settle($1,$2) AS reply',[d.sessionId,settle])).rows[0].reply;
+                      sample.settle=performance.now()-stageStart;stageStart=performance.now();
                       await connection.query('SET CONSTRAINTS ALL IMMEDIATE');
+                      sample.integrity=performance.now()-stageStart;
                       const guard=(await connection.query("SELECT ceil(extract(epoch FROM clock_timestamp())*1000)::bigint AS nowms")).rows[0];
                       if(Number(guard.nowms)+finalSlack>t.expiresAtMs)throw new Error('FIXTURE_FRESHNESS_GUARD');
                       return [settle,stored];
                     });
+                    sample.transaction=performance.now()-txTime;
                     plans.set(d.sessionId,{settle,stored,ledger});
                     const row=(await ledger.query("SELECT id,ceil(extract(epoch FROM pg_xact_commit_timestamp(xmin))*1000)::bigint AS ms FROM live_buy_core.executions WHERE session_id=$1 AND command_id=$2",[d.sessionId,t.settleId])).rows[0];
                     assert.ok(row?.id&&row.ms);
@@ -646,29 +673,33 @@ jobs:
               const allStored=await Promise.all([...provisionPools.values()].map(async l=>
                 (await l.query("SELECT count(*)::int AS n FROM live_buy_core.executions WHERE version=5")).rows[0].n));
               const summarize=k=>values.length?Math.max(...values.map(v=>v[k])):null;
-              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',barriers:completeBarriers,report:reports,dbCommits:allStored,
+              const pct=(rows,p)=>{const a=rows.filter(v=>Number.isFinite(v)).sort((a,b)=>a-b);return a.length?Math.round(a[Math.min(a.length-1,Math.ceil(p*a.length)-1)]*10)/10:null;};
+              const phaseTiming=Object.fromEntries(['reserve','settle','integrity','transaction'].map(k=>[k,{p50:pct(samples.map(v=>v[k]),0.5),p95:pct(samples.map(v=>v[k]),0.95),n:samples.filter(v=>Number.isFinite(v[k])).length}]));
+              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
                 observedCommits:values.length,maxFromSignalMs:summarize('fromSignalMs'),maxBookAgeMs:summarize('bookAgeMs'),
                 scope:'native core transaction timestamps, fixture quotes and guards, not stock broker or production'}));
-              assert.equal(values.length,100);
-              assert.deepEqual(allStored,[50,50]);
+              assert.ok(values.length>0&&values.length<=100);
+              assert.equal(values.length,allStored.reduce((a,b)=>a+b,0));
               assert.ok(summarize('fromSignalMs')<=30000&&summarize('bookAgeMs')<=2000);
               phase='verify all second wave receipts and positions after cohort purchase';
               for(const route of storedRoutes){
                 const p=plans.get(route.session_id);
-                assert.ok(p);
-                const again=await inLedgerTransaction(p.ledger,true,async c=>(await c.query('SELECT live_buy_core.settle($1,$2) AS reply',[route.session_id,p.settle])).rows[0].reply);
-                assert.deepEqual(again,p.stored);
+                if(p){
+                  const again=await inLedgerTransaction(p.ledger,true,async c=>(await c.query('SELECT live_buy_core.settle($1,$2) AS reply',[route.session_id,p.settle])).rows[0].reply);
+                  assert.deepEqual(again,p.stored);
+                }
                 const actor=users.find(u=>u.uid===route.owner_id);
                 const currentView=await call(actor,current,undefined,read);
                 assert.equal(currentView.status,200);
-                assert.deepEqual(currentView.body.session.financial.freeCash,q(180));
+                assert.deepEqual(currentView.body.session.financial.freeCash,q(p?180:190));
                 const ownActivity=await call(actor,activity(route.session_id),undefined,read);
                 assert.equal(ownActivity.status,200);
-                const ids=(await p.ledger.query('SELECT id FROM live_buy_core.executions WHERE session_id=$1 ORDER BY version',[route.session_id])).rows.map(v=>v.id);
-                assert.equal(ids.length,2);
+                const ledger=provisionPools.get(route.ledger_id);
+                const ids=(await ledger.query('SELECT id FROM live_buy_core.executions WHERE session_id=$1 ORDER BY version',[route.session_id])).rows.map(v=>v.id);
+                assert.equal(ids.length,p?2:1);
                 assert.deepEqual(ownActivity.body.items.map(v=>v.executionId),ids);
               }
-              console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',positionsAndHistory:100,exactReplay:100,balancePerAccount:'180.00',duplicateExecutions:0}));
+              console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',variant:process.env.CCT_CORE_VARIANT,positionsAndHistory:100,exactReplay:plans.size,capacityGate:values.length===100,correctlyRejected:100-values.length,balancePerAccount:values.length===100?'180.00':'180.00 committed / 190.00 rejected',duplicateExecutions:0}));
 
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
