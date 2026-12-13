@@ -92,7 +92,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Verify the stock routed provisioning window with 50+50 synthetic accounts
+      - name: Verify routed provisioning fix and receipt recovery with 50+50 synthetic accounts
         run: |
           set -Eeuo pipefail
           umask 077
@@ -384,6 +384,62 @@ jobs:
               await assert.rejects(inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[blocked.outbox_id,target.ledgerId])),e=>e.code==='55000'&&e.message==='Polymarket C06 is not pending provisioning');
               assert.equal((await db.query("SELECT count(*)::int AS n FROM pm_route.exported_c06")).rows[0].n,16);
               console.log(JSON.stringify({checkpoint:'provisioning_window_reproduced',C06Polymarket:100,traders:2,imported:16,returnedAlreadyImported:16,secondPageReachable:false,beyondWindow:84,unchangedLimitless:true}));
+              phase='install separate routed pending selector only in the synthetic control database';
+              const originalLL=(await db.query("SELECT request_id,session_id FROM demo_delivery.pending_demo_assignments('limitless')")).rows;
+              await db.exec("BEGIN;\nCREATE FUNCTION pm_route.pending_unassigned_c06()\nRETURNS TABLE (\n    request_id uuid, session_id uuid, owner_id uuid, trader_revision_id uuid,\n    settings_revision_id uuid, wallet text, run_id uuid, session_expires_at timestamptz\n)\nLANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $pending$\n    SELECT r.outbox_id, s.id, s.user_id, s.trader_revision_id,\n           settings.id, r.wallet, demo_delivery.activation_release(), s.evaluation_deadline_at\n    FROM demo_delivery.activation_requests j\n    JOIN demo_delivery.start_receipts r ON (r.outbox_id,r.session_id) = (j.request_id,j.session_id)\n    JOIN demo_delivery.subscriptions subscription\n      ON (subscription.session_id,subscription.venue,subscription.trader_key) = (r.session_id,r.venue,r.wallet)\n    JOIN polygon.paper_sessions s ON (s.id,s.trader_revision_id) = (r.session_id,r.trader_revision_id)\n    JOIN polygon.user_session_slots slot\n      ON (slot.id,slot.user_id,slot.current_session_id) = (s.slot_id,s.user_id,s.id)\n    JOIN polygon.settings_revisions settings ON (settings.id,settings.session_id) = (s.current_settings_revision_id,s.id)\n    WHERE j.activated_at IS NULL AND r.venue = 'polymarket'\n      AND s.lifecycle = 'active' AND s.evaluation_deadline_at > statement_timestamp() + interval '15 seconds'\n      AND settings.sizing_mode = 'fixed' AND settings.fixed_n > 0 AND settings.fixed_d > 0\n      AND demo_delivery.app_financial_writer(r.session_id,r.venue) IS NULL\n      AND NOT EXISTS (SELECT FROM pm_route.sessions route WHERE route.session_id=s.id)\n    ORDER BY j.attempt_after,j.request_id\n    LIMIT 16\n$pending$;\nREVOKE ALL ON FUNCTION pm_route.pending_unassigned_c06() FROM PUBLIC,polygon_executor;\nCREATE OR REPLACE FUNCTION pm_route.assign_c06(p_request uuid, p_ledger uuid)\nRETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $\nDECLARE target record; previous uuid;\nBEGIN\n    SELECT s.id AS session_id, s.user_id AS owner_id, setup.admitted AS is_public\n    INTO target\n    FROM demo_delivery.start_receipts r\n    JOIN polygon.paper_sessions s ON (s.id,s.trader_revision_id) = (r.session_id,r.trader_revision_id)\n    JOIN polygon.outbox_events event ON (event.id,event.session_id,event.receipt_id) =\n                                       (r.outbox_id,r.session_id,s.start_receipt_id)\n    JOIN polygon.command_receipts confirmation ON (confirmation.id,confirmation.result_session_id,confirmation.user_id) =\n                                                 (event.receipt_id,s.id,s.user_id)\n    CROSS JOIN LATERAL (\n        SELECT source.data_origin = 'public_api' AS admitted FROM polygon.catalog_sources source\n        WHERE source.id = s.source_id\n    ) setup\n    WHERE r.outbox_id = p_request AND r.venue = 'polymarket'\n      AND event.kind = 'paper_session.started' AND event.consumer_name = 'paper_start_observer'\n      AND event.schema_version = 'v1' AND confirmation.command_type = 'C06'\n      AND confirmation.outcome = 'succeeded';\n\n    IF NOT FOUND OR target.is_public IS DISTINCT FROM true THEN\n        RAISE EXCEPTION 'Confirmed Polymarket C06 request unavailable' USING ERRCODE = '55000';\n    END IF;\n    previous := pm_route.lookup(target.session_id,target.owner_id);\n    IF previous IS NULL AND NOT EXISTS (\n        SELECT FROM pm_route.pending_unassigned_c06() p\n        WHERE (p.request_id,p.session_id,p.owner_id) = (p_request,target.session_id,target.owner_id)\n    ) THEN\n        RAISE EXCEPTION 'Polymarket C06 is not pending provisioning' USING ERRCODE = '55000';\n    END IF;\n    RETURN pm_route.assign(target.session_id,target.owner_id,p_ledger);\nEND\n$;\nREVOKE ALL ON FUNCTION pm_route.assign_c06(uuid,uuid) FROM PUBLIC,polygon_executor;\nCOMMIT;\n");
+              const routedWindow=async()=>(await db.query('SELECT * FROM pm_route.pending_unassigned_c06()')).rows;
+              const sizes=[];let deferred=null;
+              for(let batch=0;batch<8;batch++){
+                const window=await routedWindow();
+                sizes.push(window.length);
+                if(!window.length)break;
+                for(const t of window){
+                  assert.ok(!firstIds.has(t.request_id));
+                  const target=candidates.find(c=>c.wallet===t.wallet);
+                  assert.ok(target);
+                  const assignment=await inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[t.request_id,target.ledgerId]));
+                  assert.equal(assignment.rows[0].id,target.ledgerId);
+                  if(deferred===null){
+                    const exported=await inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.export_c06_finance($1::uuid) AS seed',[t.request_id]));
+                    const beforeImport=exported.rows[0].seed;
+                    assert.equal(beforeImport.sessionId,t.session_id);
+                    const actor=users.find(u=>u.uid===t.owner_id);
+                    assert.equal((await call(actor,current,undefined,read)).status,503);
+                    deferred={t,target,beforeImport,actor};
+                    continue; // Lose the answer after committing the original C06 export.
+                  }
+                  const imported=await provisionC06(owner,provisionPools,t.request_id);
+                  assert.equal(imported.sessionId,t.session_id);
+                }
+              }
+              assert.deepEqual(sizes,[16,16,16,16,16,4,0]);
+              assert.ok(deferred);
+              const again=await inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[deferred.t.request_id,deferred.target.ledgerId]));
+              assert.equal(again.rows[0].id,deferred.target.ledgerId);
+              const recovered=await provisionC06(owner,provisionPools,deferred.t.request_id);
+              assert.equal(recovered.receiptId,deferred.beforeImport.receiptId);
+              assert.equal(recovered.snapshotId,deferred.beforeImport.snapshotId);
+              assert.deepEqual(await provisionC06(owner,provisionPools,deferred.t.request_id),recovered);
+              const isolatedWrong=[...ledgers.keys()].find(id=>id!==deferred.target.ledgerId);
+              await assert.rejects(inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[deferred.t.request_id,isolatedWrong])),e=>e.code==='55000');
+              const storedRoutes=(await db.query('SELECT session_id,owner_id,ledger_id FROM pm_route.sessions')).rows;
+              assert.equal(storedRoutes.length,100);
+              const grouped=new Map();
+              for(const route of storedRoutes){
+                const actor=users.find(u=>u.uid===route.owner_id);
+                const readback=await call(actor,current,undefined,read);
+                assert.equal(readback.status,200,JSON.stringify({stage:'cohort-read',code:readback.body.reasonCode}));
+                assert.equal(readback.body.session.summary.sessionId,route.session_id);
+                grouped.set(route.ledger_id,(grouped.get(route.ledger_id)??0)+1);
+              }
+              assert.deepEqual([...grouped.values()].sort(),[50,50]);
+              assert.deepEqual((await db.query("SELECT request_id,session_id FROM demo_delivery.pending_demo_assignments('limitless')")).rows,originalLL);
+              const untouched=(await db.query("SELECT request_id FROM demo_delivery.pending_demo_assignments('polymarket')")).rows;
+              assert.deepEqual(untouched.map(t=>t.request_id),firstWindow.map(t=>t.request_id));
+              const controlExports=(await db.query('SELECT count(*)::int AS n FROM pm_route.exported_c06')).rows[0].n;
+              assert.equal(controlExports,100);
+              console.log(JSON.stringify({checkpoint:'provisioning_window_fixed',C06Polymarket:100,traders:[50,50],batches:sizes,openedAndRead:100,exactRetry:true,otherLedgerRejected:true,limitlessUnchanged:true,legacyUnchanged:true,buyAndActivityChecks:2}));
+
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
               await Promise.all([...provisionPools.values(),...ledgers.values()].map(p=>p.end()));
