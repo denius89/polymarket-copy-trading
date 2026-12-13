@@ -40,6 +40,9 @@ jobs:
           git -C repo archive "$CANDIDATE_COMMIT" -- "$prefix/polygon-live-buy-compose-20261113" "$prefix/polygon-live-db-20261113" "$prefix/polygon-live-resume-db-20261113" "$prefix/staff-db" | tar -xf - -C kit --strip-components=3
           git -C repo archive "$CANDIDATE_COMMIT" -- scripts/v00-upstream-db scripts/v00-session-db scripts/polygon-paper-db scripts/v00-email-db scripts/polygon-http-db | tar -xf - -C kit
           mv kit/scripts kit/base-sql
+          mkdir kit/collector
+          c=tools/oracle-collectors/sources/breakthebank
+          git -C repo archive "$CANDIDATE_COMMIT" -- "$c/personal_range.py" "$c/personal_source.py" "$c/resolver.py" "$c/source.py" "$c/maker_provenance.py" "$c/maker_core.py" "$c/rtds_provenance.py" "$c/numeric_match.py" | tar -xf - -C kit/collector --strip-components=4
           curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
           printf '%s  %s\n' f52ec50e959d72d5c680d9731420b2661cd2a8070e94c7369b6ddfcd8b7278be node-v24.9.0-linux-x64.tar.xz | sha256sum -c
           tar -xf node-v24.9.0-linux-x64.tar.xz
@@ -71,7 +74,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Verify virtual Polymarket BUY and sibling Limitless session
+      - name: Verify collector range, virtual Polymarket BUY and sibling Limitless session
         run: |
           set -Eeuo pipefail
           umask 077
@@ -79,8 +82,76 @@ jobs:
           export CCT_SMOKE_SOCKET="$dir/socket"
           node="$dir/node-v24.9.0-linux-x64/bin/node"
           cd "$dir/kit/polygon-live-buy-compose-20261113"
+          cat > ../collector/range-smoke.py <<'CCT_PY'
+          """Feed the committed collector range parser only local synthetic JSON-RPC evidence."""
+          import copy
+          import json
+          import sys
+          from time import monotonic
+
+          from personal_range import ingest_envelope, read_range
+          from personal_source import STANDARD
+          from resolver import FILL, Skip
+
+          payload = json.load(sys.stdin)
+          cursor = payload['cursor']
+          base, previous, tip = cursor['baseline'], payload['previousHeader'], payload['header']
+          tx_hash = payload['txHash']
+          wallet = cursor['wallet']
+          owner_topic = '0x' + '0' * 24 + wallet[2:]
+          counterparty_topic = '0x' + '0' * 24 + 'e' * 40
+          block_index = {int(h['number']): {
+              'number': hex(int(h['number'])), 'hash': h['hash'], 'parentHash': h['parentHash'],
+              'timestamp': hex(int(h['timestampSeconds']))} for h in (base, previous, tip)}
+          n = int(tip['number'])
+          raw = {'address': STANDARD, 'removed': False, 'transactionHash': tx_hash,
+                 'blockHash': tip['hash'], 'blockNumber': hex(n), 'logIndex': '0x0',
+                 'topics': [FILL, '0x' + 'd' * 64, owner_topic, counterparty_topic],
+                 'data': '0x' + ''.join(f'{v:064x}' for v in (0, 123, 10_000_000, 20_000_000, 0, 0, 0))}
+          receipt = dict(status='0x1', transactionHash=tx_hash, blockHash=tip['hash'],
+                         blockNumber=hex(n), logs=[raw])
+
+          def make_rpc(missing_log=False):
+              def rpc(method, args, timeout):
+                  assert timeout > 0
+                  if method == 'eth_chainId':
+                      assert args == []
+                      return '0x89'
+                  if method == 'eth_getBlockByNumber':
+                      return copy.deepcopy(block_index[n if args[0] == 'finalized' else int(args[0], 16)])
+                  if method == 'eth_getLogs':
+                      flt = args[0]
+                      assert flt['topics'] == [FILL, None, owner_topic]
+                      assert flt['fromBlock'] == flt['toBlock'] == hex(n)
+                      return [copy.deepcopy(raw)] if flt['address'] == STANDARD else []
+                  if method == 'eth_getTransactionReceipt':
+                      assert args == [tx_hash]
+                      result = copy.deepcopy(receipt)
+                      if missing_log:
+                          result['logs'] = []
+                      return result
+                  raise AssertionError('Unexpected synthetic RPC method')
+              return rpc
+
+          try:
+              read_range(make_rpc(missing_log=True), cursor, deadline=monotonic() + 5)
+              raise AssertionError('Collector accepted an event missing from its receipt')
+          except Skip as error:
+              assert error.reason == 'PERSONAL_FILL_IDENTITY'
+
+          range_rows = read_range(make_rpc(), cursor, deadline=monotonic() + 5)
+          headers, logs = range_rows
+          assert list(headers) == [n] and len(logs) == 1
+          assert logs[0]['transactionHash'] == tx_hash and logs[0]['side'] == 'BUY'
+          quote = dict(normalizedLog=logs[0], reserveId=payload['admissionId'],
+                       event=dict(venueReceipt=dict(evidenceRef='8' * 64)))
+          envelope = ingest_envelope(cursor, range_rows, payload['operationId'], quote=quote,
+                                     binding=payload['binding'], now_ms=payload['nowMs'])
+          assert envelope['request']['evaluations'][0]['evidence']['kind'] == 'candidate'
+          print(json.dumps(envelope, separators=(',', ':')))
+          CCT_PY
           cat > cct-native-smoke.mjs <<'CCT_TEST'
-          import {readFile,writeFile} from 'node:fs/promises';import {pathToFileURL} from 'node:url';import {randomUUID,createHash} from 'node:crypto';import assert from 'node:assert/strict';
+          import {readFile,writeFile} from 'node:fs/promises';import {pathToFileURL,fileURLToPath} from 'node:url';import {randomUUID,createHash} from 'node:crypto';import assert from 'node:assert/strict';
           import {baseline,loadLive,loadSource,start} from './fixture/baseline.mjs';
           import {PaperService} from '../api/apps/api/src/paper/service.ts';
           import pg from '../api/node_modules/pg/lib/index.js';
@@ -154,7 +225,17 @@ jobs:
            async function admission(kind,request,txh){const id=randomUUID();await db.query("INSERT INTO polygon_buy.admissions VALUES($1,$2,$3,$4,$5,$6,0,'123',$7,'synthetic-profile','synthetic-clock','synthetic-fee','synthetic-book',clock_timestamp()-interval '1 second',clock_timestamp()+interval '2 minutes')",[id,sid,run,kind,request,txh,binding.conditionId]);return id}
            const admissionId=await admission('reserve',req,hash('6'));
            const h2={number:'102',hash:hash('7'),parentHash:hash('b'),timestampSeconds:String(Math.floor(Date.now()/1000))};
-           phase='queue new admitted observation';await worker('live_activity_ingest',ingest(h2,skipped.result.checkpoint,log(102,hash('7'),hash('6')),{schemaVersion:'paper-buy-pending-v1',kind:'candidate',admissionId,binding,evidenceSha256:'8'.repeat(64)}));
+           phase='collector range → SQL admission';
+           const cInput={cursor:{runId:run,sessionId:sid,wallet:'0x'+'1'.repeat(40),
+             baseline:arm.request.baseline,checkpoint:skipped.result.checkpoint,armedAt:armed.result.armedAt,personalStart:null,version:'1'},
+             previousHeader:header,header:h2,txHash:hash('6'),admissionId,binding,operationId:randomUUID(),nowMs:Date.now()};
+           const evidence=execFileSync('python3',['-B',fileURLToPath(new URL('../collector/range-smoke.py',import.meta.url))],{
+             input:JSON.stringify(cInput),encoding:'utf8',timeout:8000,stdio:['pipe','pipe','pipe']
+           });
+           const ingested = await worker('live_activity_ingest',JSON.parse(evidence));
+           assert.equal(ingested.result.accepted,'1');
+           checks.push('collector canonical range from synthetic RPC: one BUY, mismatched receipt refused');
+
            // SQL worker commands use the documented SQL RPCs under the synthetic
            // worker role; no claim about collector, staff HTTP, or Node writer compatibility.
            const writer={execute:async(kind,p)=>{const r=await tx(()=>rpc('live_buy_'+kind+'_v1',p),u.writer);assert.equal(r.http,200);return r.result;}};
@@ -177,7 +258,7 @@ jobs:
            const readLL=()=>service.execute(llUser.auth,{kind:'session',sessionId:llSid});
            const ll=await readLL(); assert.equal(ll.status,200); assert.equal(ll.body.session.summary.sessionId,llSid);
            assert.equal((await service.execute(u.auth,{kind:'session',sessionId:llSid})).status,404);
-           
+
            const activity=await getActivity(); assert.equal(activity.status,200);
            const filled=activity.body.items.filter(item=>item.decision.status==='filled');
            assert.equal(filled.length,1); assert.equal(filled[0].decision.copy.intentId,req.intentId);
@@ -200,14 +281,14 @@ jobs:
            const activityAfter=await getActivity();assert.equal(activityAfter.status,200);
            assert.deepEqual(activityAfter.body.items,activity.body.items);
           assert.equal(reopened.financial.positions.length,1);
-           checks.push('same settle result, snapshot and balance after native single-user close/reopen and exact replay');
+           checks.push('same settle result, snapshot and balance after native PostgreSQL restart and exact replay');
            await afterPool.end();
-           console.log(JSON.stringify({status:'PASS',scope:'synthetic native PostgreSQL Unix-socket smoke; not collector or Limitless BUY',venue:'polymarket',positionCount:read.financial.positions.length,expectedFreeCash:free,verifications:checks}));
+           console.log(JSON.stringify({status:'PASS',scope:'synthetic canonical collector range into Polymarket SQL BUY via native Unix socket; not full collector daemon or Limitless BUY',venue:'polymarket',positionCount:read.financial.positions.length,expectedFreeCash:free,verifications:checks}));
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,phase}));process.exitCode=1; await db.close(); process.exit(1)}finally{await db.close()}
           CCT_TEST
           "$node" --check ./cct-native-smoke.mjs
           "$node" ./cct-native-smoke.mjs | tee "$dir/check-result.json"
-          printf '%s\n' 'Synthetic smoke only: one Polymarket BUY via scoped SQL RPC; one Limitless session for cross-account and recovery checks. No live collector or Limitless BUY is certified.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Synthetic smoke only: one Polymarket BUY from the real canonical-range parser using synthetic RPC; one Limitless session for cross-account and recovery checks. No live collector or Limitless BUY is certified.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable database and volumes
         if: always()
         run: docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
