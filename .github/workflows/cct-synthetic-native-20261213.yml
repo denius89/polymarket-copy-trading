@@ -69,7 +69,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Compare stock integrity checks with deferred per-session validation
+      - name: Compare serialized writes and bounded retries with full validation
         run: |
           set -Eeuo pipefail
           umask 077
@@ -88,7 +88,7 @@ jobs:
            'receipts','reservation_events','scopes','snapshots'
           ];
           BEGIN
-           IF current_database()<>'cct_core_coalesced_two'
+           IF current_database() NOT IN ('cct_core_coalesced_one','cct_core_coalesced_two')
               OR inet_server_addr() IS NOT NULL OR current_setting('listen_addresses')<>''
               OR EXISTS (SELECT FROM live_buy_core.scopes)
               OR EXISTS (SELECT FROM pg_namespace WHERE nspname IN ('polygon','polygon_buy','limitless_buy'))
@@ -168,9 +168,9 @@ jobs:
 
           const socket=process.env.CCT_SMOKE_SOCKET;
           assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket');
-          const workers=2;
           const candidate=process.env.CCT_CORE_VARIANT;
-          const database=new Map([['stock','cct_core_sweep_two'],['coalesced','cct_core_coalesced_two']]).get(candidate);
+          const workers=candidate==='one'?1:2;
+          const database=new Map([['one','cct_core_coalesced_one'],['retry2','cct_core_coalesced_two']]).get(candidate);
           assert.ok(database);
           const config={host:socket,database,port:5432,user:'postgres',connectionTimeoutMillis:1500};
           const pool=new pg.Pool({...config,max:9});
@@ -182,15 +182,15 @@ jobs:
           let forbiddenBookAgeMs=2000;
           const commitBudgetMs=25;
 
-          async function purchase(client, account, observedAt, wave){
+          async function purchase(client, account, observedAt, wave, previousPlan=null){
             if(Date.now()>=observedAt+forbiddenBookAgeMs-commitBudgetMs)return {status:'expired_before_reserve',admitted:false};
             const rev=randomUUID(), intentId=randomUUID(), executionId=randomUUID();
             const version=1+2*account.commits;
             const conditionId='synthetic-condition-'+account.trader,tokenId='synthetic-token-'+account.trader;
-            const request={commandId:randomUUID(),intentId,observationId:randomUUID(),expectedVersion:String(version),
+            const request=previousPlan?.request??{commandId:randomUUID(),intentId,observationId:randomUUID(),expectedVersion:String(version),
               conditionId,tokenId,sizingRevisionId:rev,admissionRevisionId:rev,evidenceRef:'synthetic-financial-isolation:'+wave+':'+account.trader,
               desiredNotional:Q(10),fullQuantity:Q(20),quantityStep:Q(1,1000000),priceCap:Q(1,2),feeCashBound:Q(1,5),delayMs:'0'};
-            const settle={commandId:executionId,intentId,expectedVersion:String(version+1),confirmationId:randomUUID(),
+            const settle=previousPlan?.settle??{commandId:executionId,intentId,expectedVersion:String(version+1),confirmationId:randomUUID(),
               evidenceRef:request.evidenceRef,fills:[{fillId:randomUUID(),price:Q(49,100),quantityGross:Q(20),quantityFee:Q(0),cashFee:Q(1,10)}]};
             let phase='begin',admitted=false;
             const started=performance.now();
@@ -221,7 +221,7 @@ jobs:
                       reserveMs,settleMs,integrityMs,commitMs:performance.now()-commitStart,recorded,settle,account};
             }catch(e){
               await client.query('ROLLBACK');
-              if(e.code==='40001' && /^could not serialize access/.test(e.message))return {status:'engine_serialization',admitted,phase};
+              if(e.code==='40001' && /^could not serialize access/.test(e.message))return {status:'engine_serialization',admitted,phase,retryPlan:{request,settle}};
               if(e.code==='40001')return {status:'application_conflict',admitted,phase};
               if(!e.code && phase==='commit')return {status:'unknown',admitted,phase};
               throw e;
@@ -239,7 +239,7 @@ jobs:
             assert.deepEqual(rows(await pool.query("SELECT current_database() AS db,current_setting('server_version_num') AS version,inet_server_addr() IS NULL AS unix,current_setting('listen_addresses') = '' AS isolated")),
                              [{db:database,version:'170012',unix:true,isolated:true}]);
             for(const name of ['001-core.sql','002-state.sql','003-write.sql','004-integrity.sql']) await pool.query(await readFile('./core/'+name,'utf8'));
-            if(candidate==='coalesced')await pool.query(await readFile('./coalesced-validation-prototype.sql','utf8'));
+            await pool.query(await readFile('./coalesced-validation-prototype.sql','utf8'));
             const admin=await pool.connect();
             try{
               await admin.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -286,7 +286,7 @@ jobs:
               await correctness.query('COMMIT');
             }finally{correctness.release();}
             assert.deepEqual([await readState(auditSession),await readState(otherSession)],unchanged);
-            if(candidate==='coalesced')assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
+            assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
             const report=[], commits=[];
             for(let wave=0;wave<2;wave++){
               let next=0;
@@ -297,8 +297,15 @@ jobs:
                 try{
                   while(next<people.length){
                     const a=people[next++];
-                    const result=await purchase(connection,a,observed,wave+1);
-                    outcomes.push({...result,group:a.trader});
+                    let result=await purchase(connection,a,observed,wave+1), retries=0, everAdmitted=result.admitted;
+                    while(candidate==='retry2' && result.status==='engine_serialization' && retries<4 && Date.now()+38<observed+forbiddenBookAgeMs){
+                      const plan=result.retryPlan;
+                      retries++;
+                      await delay(4+retries*6+(a.trader+wave)%3);
+                      result=await purchase(connection,a,observed,wave+1,plan);
+                      everAdmitted||=result.admitted;
+                    }
+                    outcomes.push({...result,admitted:everAdmitted,group:a.trader,retries});
                   }
                 }finally{connection.release();}
               }));
@@ -312,7 +319,7 @@ jobs:
                 return {trader,received:50,reservePassed:sub.filter(x=>x.admitted).length,committed:sub.filter(x=>x.status==='committed').length};
               });
               report.push({wave:wave+1,received:100,committed:committed.length,commitWithin30Seconds:committed.filter(x=>x.bookAgeMs<=30000).length,
-                late,elapsedMs:Math.round(performance.now()-begin),cohorts:sections,failures,
+                late,attemptRetries:outcomes.reduce((a,r)=>a+r.retries,0),committedAfterRetry:committed.filter(r=>r.retries>0).length,elapsedMs:Math.round(performance.now()-begin),cohorts:sections,failures,
                 bookAgeP95Ms:p95(committed,'bookAgeMs'),maxBookAgeMs:committed.length?Math.max(...committed.map(r=>r.bookAgeMs)):null,
                 stagesP95Ms:{reserve:p95(committed,'reserveMs'),settle:p95(committed,'settleMs'),integrity:p95(committed,'integrityMs'),commit:p95(committed,'commitMs')}});
             }
@@ -330,7 +337,7 @@ jobs:
               }
             }finally{replayClient.release();}
             assert.deepEqual(rows(await pool.query('SELECT count(*)::int AS executions,count(DISTINCT (session_id,intent_id))::int AS distinct_intents FROM live_buy_core.executions'))[0],audit);
-            if(candidate==='coalesced')assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
+            assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
             console.log(JSON.stringify({status:'COMPLETE',variant:candidate,scope:'financial core only; synthetic book, no order collector or production throughput claim',
               integrityControls:['damaged second account refused','write after early validation refused','immediate constraint refusal','savepoint rollback remains valid'],
               releaseGateMetInCore:report.every(w=>w.committed===100&&w.late===0&&w.commitWithin30Seconds===100),
@@ -338,7 +345,7 @@ jobs:
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,message:e.message?.slice(0,200)}));process.exitCode=1}
           finally{await pool.end()}
           CCT_TEST
-          for variant in stock coalesced; do
+          for variant in one retry2; do
             CCT_CORE_VARIANT="$variant" "$node" ./cct-financial-core.mjs | tee "$dir/check-result-$variant.json"
           done
           printf '%s\n' 'Financial-core diagnostic only. This job does not certify the integrated release.' >> "$GITHUB_STEP_SUMMARY"
