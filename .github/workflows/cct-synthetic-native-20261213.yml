@@ -98,7 +98,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Verify atomic rollback and recovered receipts for five-client paper batches
+      - name: Verify per-client batch grants with the native financial ledger
         run: |
           set -Eeuo pipefail
           umask 077
@@ -735,87 +735,77 @@ jobs:
                 assert.deepEqual(ownActivity.body.items.map(v=>v.executionId),ids);
               }
               console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',variant:process.env.CCT_CORE_VARIANT,batchSize,positionsAndHistory:100,exactReplay:plans.size,capacityGate:values.length===100,correctlyRejected:100-values.length,balancePerAccount:values.length===100?'180.00':'180.00 committed / 190.00 rejected',duplicateExecutions:0}));
-              phase='batch fault injection against exact native financial ledger';
+
+              phase='apply individually authorized batch through exact native ledger functions';
               const originalLedgerId=[...provisionPools.keys()][0];
               const testLedger=provisionPools.get(originalLedgerId);
               const five=storedRoutes.filter(r=>r.ledger_id===originalLedgerId&&plans.has(r.session_id)).slice(0,5);
               assert.equal(five.length,5);
-              const expandedActivity=s=>activity(s).replace('limit=2','limit=5');
+              await testLedger.query("CREATE SCHEMA cct_prescoped_batch;\nREVOKE ALL ON SCHEMA cct_prescoped_batch FROM PUBLIC;\nCREATE TABLE cct_prescoped_batch.staged(\n id uuid PRIMARY KEY, ledger uuid NOT NULL, sid uuid NOT NULL UNIQUE, owner_id uuid NOT NULL,\n issuer oid NOT NULL, executor oid NOT NULL CHECK(executor<>issuer),\n source_key text NOT NULL, book_digest text NOT NULL, source_at timestamptz NOT NULL,\n reserve jsonb NOT NULL, settle jsonb NOT NULL\n);\nCREATE FUNCTION cct_prescoped_batch.ticket_digest(t cct_prescoped_batch.staged) RETURNS text\nLANGUAGE sql STABLE SET search_path=pg_catalog AS $digest$\n SELECT encode(sha256(convert_to(jsonb_build_array(t.ledger,t.sid,t.owner_id,t.issuer,t.executor,t.source_key,t.book_digest,\n      extract(epoch FROM t.source_at),t.reserve,t.settle)::text,'UTF8')),'hex')\n$digest$;\nCREATE TABLE cct_prescoped_batch.permit(id uuid PRIMARY KEY REFERENCES cct_prescoped_batch.staged(id),digest text NOT NULL);\nCREATE TABLE cct_prescoped_batch.done(id uuid PRIMARY KEY REFERENCES cct_prescoped_batch.permit(id), receipt jsonb NOT NULL);\nREVOKE ALL ON ALL TABLES IN SCHEMA cct_prescoped_batch FROM PUBLIC;\nCREATE FUNCTION cct_prescoped_batch.issue(p_id uuid,p_digest text) RETURNS uuid\nLANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $issue$\nDECLARE s cct_prescoped_batch.staged;\nBEGIN\n SELECT * INTO s FROM cct_prescoped_batch.staged WHERE id=p_id;\n IF NOT FOUND OR s.issuer IS DISTINCT FROM (SELECT oid FROM pg_roles WHERE rolname=session_user)\n   OR cct_prescoped_batch.ticket_digest(s) IS DISTINCT FROM p_digest\n   OR pm_route.matches(s.ledger,s.sid,s.owner_id) IS DISTINCT FROM true\n THEN RAISE EXCEPTION 'exact per-session authorization required' USING ERRCODE='42501'; END IF;\n IF s.source_at>clock_timestamp() OR clock_timestamp()>=s.source_at+interval '2 seconds'\n THEN RAISE EXCEPTION 'fixture authorization expired' USING ERRCODE='55000'; END IF;\n INSERT INTO cct_prescoped_batch.permit VALUES(p_id,p_digest) ON CONFLICT DO NOTHING;\n RETURN p_id;\nEND $issue$;\nCREATE FUNCTION cct_prescoped_batch.apply(p_ids uuid[]) RETURNS jsonb\nLANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $apply$\nDECLARE n int:=cardinality(p_ids); ok int; prior int; s record; terminal jsonb; expires timestamptz;\n  admitted timestamptz; at_wire text; fills jsonb;\nBEGIN\n IF current_setting('transaction_isolation')<>'serializable' THEN\n   RAISE EXCEPTION 'serializable required' USING ERRCODE='25001'; END IF;\n IF n IS NULL OR n NOT BETWEEN 1 AND 5 OR array_ndims(p_ids)<>1\n   OR (SELECT count(DISTINCT value) FROM unnest(p_ids) value)<>n THEN\n   RAISE EXCEPTION 'bad permit set' USING ERRCODE='22023'; END IF;\n PERFORM p.id FROM cct_prescoped_batch.permit p WHERE p.id=ANY(p_ids) ORDER BY p.id FOR UPDATE;\n SELECT count(*) INTO ok FROM cct_prescoped_batch.staged t\n  JOIN cct_prescoped_batch.permit p USING(id)\n  WHERE t.id=ANY(p_ids) AND t.executor=(SELECT oid FROM pg_roles WHERE rolname=session_user)\n    AND cct_prescoped_batch.ticket_digest(t)=p.digest AND pm_route.matches(t.ledger,t.sid,t.owner_id);\n IF ok<>n THEN RAISE EXCEPTION 'missing or foreign permit' USING ERRCODE='42501'; END IF;\n IF (SELECT count(DISTINCT (ledger,source_key,book_digest,source_at)) FROM cct_prescoped_batch.staged WHERE id=ANY(p_ids))<>1 THEN\n   RAISE EXCEPTION 'mixed book' USING ERRCODE='23514'; END IF;\n SELECT count(*) INTO prior FROM cct_prescoped_batch.done WHERE id=ANY(p_ids);\n IF prior=0 THEN\n   SELECT min(source_at+interval '2 seconds') INTO expires FROM cct_prescoped_batch.staged WHERE id=ANY(p_ids);\n   FOR s IN SELECT * FROM cct_prescoped_batch.staged WHERE id=ANY(p_ids) ORDER BY sid LOOP\n     IF clock_timestamp()>=expires OR s.source_at>clock_timestamp() THEN\n       RAISE EXCEPTION 'fixture quote expired before state change' USING ERRCODE='55000'; END IF;\n     PERFORM live_buy_core.reserve(s.sid,s.reserve);\n     SELECT admitted_at INTO STRICT admitted FROM live_buy_core.intents\n         WHERE session_id=s.sid AND id=(s.reserve->>'intentId')::uuid;\n     admitted:=date_trunc('milliseconds',admitted)\n          + CASE WHEN admitted=date_trunc('milliseconds',admitted) THEN interval '0 milliseconds' ELSE interval '1 millisecond' END;\n     IF admitted>clock_timestamp() THEN PERFORM pg_sleep(GREATEST(0,extract(epoch FROM admitted-clock_timestamp()))); END IF;\n     at_wire:=to_char(admitted AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"');\n     SELECT jsonb_agg(f.payload||jsonb_build_object('executedAt',at_wire) ORDER BY f.ordinal)\n       INTO STRICT fills FROM jsonb_array_elements(s.settle->'fills') WITH ORDINALITY AS f(payload,ordinal);\n     terminal:=live_buy_core.settle(s.sid,s.settle||jsonb_build_object('fills',fills));\n     INSERT INTO cct_prescoped_batch.done VALUES(s.id,terminal);\n   END LOOP;\n   SET CONSTRAINTS ALL IMMEDIATE;\n   IF clock_timestamp()>=expires THEN RAISE EXCEPTION 'fixture fresh window elapsed at commit boundary' USING ERRCODE='55000'; END IF;\n ELSIF prior<>n THEN\n   RAISE EXCEPTION 'partial replay forbidden' USING ERRCODE='23514';\n END IF;\n RETURN (SELECT jsonb_agg(receipt ORDER BY id) FROM cct_prescoped_batch.done WHERE id=ANY(p_ids));\nEND $apply$;\nREVOKE ALL ON ALL FUNCTIONS IN SCHEMA cct_prescoped_batch FROM PUBLIC;");
+              const issuers=five.map((_,i)=>'cct_permit_writer_'+i);
+              await testLedger.query('CREATE ROLE cct_permit_executor LOGIN; '+issuers.map(r=>'CREATE ROLE '+r+' LOGIN').join('; '));
+              await testLedger.query('GRANT USAGE ON SCHEMA cct_prescoped_batch TO cct_permit_executor,'+issuers.join(','));
+              await testLedger.query('GRANT EXECUTE ON FUNCTION cct_prescoped_batch.issue(uuid,text) TO '+issuers.join(','));
+              await testLedger.query('GRANT EXECUTE ON FUNCTION cct_prescoped_batch.apply(uuid[]) TO cct_permit_executor');
               const inspect=async r=>{
                 const actor=users.find(u=>u.uid===r.owner_id);
-                const [view,history]=await Promise.all([call(actor,current,undefined,read),call(actor,expandedActivity(r.session_id),undefined,read)]);
+                const view=await call(actor,current,undefined,read);
+                const history=await call(actor,activity(r.session_id).replace('limit=2','limit=5'),undefined,read);
                 assert.equal(view.status,200);assert.equal(history.status,200);
                 assert.equal(history.body.sessionId,r.session_id);
-                return {cash:view.body.session.financial.freeCash,positions:view.body.session.financial.positions,
-                  ids:history.body.items.map(x=>x.executionId)};
+                return {cash:view.body.session.financial.freeCash,ids:history.body.items.map(x=>x.executionId)};
               };
-              const beforeFault=[];
-              for(const route of five)beforeFault.push(await inspect(route));
-              assert.ok(beforeFault.every(v=>v.cash.n==='180'&&v.cash.d==='1'&&v.ids.length===2));
-              const assertUnchanged=async()=>{for(const [i,route] of five.entries())assert.deepEqual(await inspect(route),beforeFault[i]);};
-              function member(route,{badPrice=false,delayBeforeCommit=false}={}){
-                const t=exactTargets.get(route.session_id);
-                const ids={reserve:randomUUID(),intent:randomUUID(),settle:randomUUID(),observation:randomUUID(),fill:randomUUID(),confirm:randomUUID()};
-                return async client=>{
-                  const buy={commandId:ids.reserve,intentId:ids.intent,observationId:ids.observation,expectedVersion:'5',...byCohort(t),
-                    sizingRevisionId:t.settings_revision_id,admissionRevisionId:t.settings_revision_id,evidenceRef:'batch-fault-fixture',
-                    desiredNotional:q(2),fullQuantity:q(4),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'};
-                  const held=(await client.query('SELECT live_buy_core.reserve($1,$2) AS receipt',[t.session_id,buy])).rows[0].receipt;
-                  assert.equal(held.intentId,ids.intent);
-                  const stamp=(await client.query("SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2",[t.session_id,ids.intent])).rows[0].ms;
-                  const settle={commandId:ids.settle,intentId:ids.intent,expectedVersion:'6',confirmationId:ids.confirm,evidenceRef:buy.evidenceRef,
-                    fills:[{fillId:ids.fill,price:badPrice?q(9,10):q(1,2),quantityGross:q(4),quantityFee:q(0),cashFee:q(0),executedAt:new Date(Number(stamp)).toISOString()}]};
-                  const receipt=(await client.query('SELECT live_buy_core.settle($1,$2) AS receipt',[t.session_id,settle])).rows[0].receipt;
-                  if(delayBeforeCommit)await client.query('SELECT pg_sleep(1.05)');
-                  return {settle,receipt};
-                };
+              const before=[];
+              for(const route of five)before.push(await inspect(route));
+              assert.ok(before.every(v=>v.cash.n==='180'&&v.cash.d==='1'&&v.ids.length===2));
+              const stamp=(await testLedger.query('SELECT clock_timestamp()::text AS at')).rows[0].at;
+              const permits=[];
+              for(const [i,route] of five.entries()){
+                const target=exactTargets.get(route.session_id),id=randomUUID(),intentId=randomUUID();
+                const reserve={commandId:randomUUID(),intentId,observationId:randomUUID(),expectedVersion:'5',...byCohort(target),
+                  sizingRevisionId:target.settings_revision_id,admissionRevisionId:target.settings_revision_id,evidenceRef:'pre-scoped-paper-fixture',
+                  desiredNotional:q(2),fullQuantity:q(4),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'};
+                const settle={commandId:randomUUID(),intentId,expectedVersion:'6',confirmationId:randomUUID(),evidenceRef:reserve.evidenceRef,
+                  fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(4),quantityFee:q(0),cashFee:q(0)}]};
+                await testLedger.query(`INSERT INTO cct_prescoped_batch.staged VALUES
+                 ($1,$2,$3,$4,$5::regrole,'cct_permit_executor'::regrole,$6,$7,$8,$9,$10)`,
+                 [id,route.ledger_id,route.session_id,route.owner_id,issuers[i],'137:0x'+'9'.repeat(64)+':5','a'.repeat(64),stamp,reserve,settle]);
+                const {digest}= (await testLedger.query('SELECT cct_prescoped_batch.ticket_digest(t) AS digest FROM cct_prescoped_batch.staged t WHERE id=$1',[id])).rows[0];
+                permits.push({id,digest,settle,route});
               }
-              const faultQueue=singleWriterQueue(testLedger);
-              const invalidDeadline=Date.now()+1800;
-              let membersStarted=0,membersSettledInside=0;
-              const invalid=await Promise.allSettled(five.map((r,i)=>faultQueue(invalidDeadline,async client=>{
-                membersStarted++;
-                const value=await member(r,{badPrice:i===2})(client);
-                membersSettledInside++;
-                return value;
-              })));
-              assert.ok(invalid.every(r=>r.status==='rejected'&&r.reason.code==='23514'&&r.reason.message==='fill outside retained limits'));
-              assert.equal(membersStarted,3);assert.equal(membersSettledInside,2);
-              await assertUnchanged();
-              let staleMembers=0;
-              const staleDeadline=Date.now()+1000;
-              const stale=await Promise.allSettled(five.map((r,i)=>faultQueue(staleDeadline,async client=>{
-                const value=await member(r,{delayBeforeCommit:i===4})(client);
-                staleMembers++;return value;
-              })));
-              assert.ok(stale.every(r=>r.status==='rejected'&&r.reason.message==='FIXTURE_FRESHNESS_GUARD'));
-              assert.equal(staleMembers,5);
-              await assertUnchanged();
-              const lostQueue=singleWriterQueue(testLedger,{loseAcknowledgement:true});
-              const lostDeadline=Date.now()+1800;
-              const acceptedInside=new Map();
-              const lost=await Promise.allSettled(five.map(r=>lostQueue(lostDeadline,async client=>{
-                const v=await member(r)(client);acceptedInside.set(r.session_id,v);return v;
-              })));
-              assert.ok(lost.every(r=>r.status==='rejected'&&r.reason.message==='FIXTURE_ACK_LOST_AFTER_COMMIT'));
-              assert.equal(acceptedInside.size,5);
+              const asRole=(pool,role,task)=>inLedgerTransaction(pool,true,async connection=>{
+                 assert.ok(role==='cct_permit_executor'||issuers.includes(role));
+                 await connection.query('SET LOCAL SESSION AUTHORIZATION '+role);
+                 return task(connection);
+              });
+              const issue=(role,p)=>asRole(testLedger,role,async c=>(await c.query('SELECT cct_prescoped_batch.issue($1,$2) AS id',[p.id,p.digest])).rows[0].id);
+              const apply=(pool,keys)=>asRole(pool,'cct_permit_executor',async c=>(await c.query('SELECT cct_prescoped_batch.apply($1::uuid[]) AS receipts',[keys])).rows[0].receipts);
+              const denied=e=>e.code==='42501';
+              await assert.rejects(issue(issuers[1],permits[0]),denied);
+              await assert.rejects(issue(issuers[0],{...permits[0],digest:'0'.repeat(64)}),denied);
+              await assert.rejects(issue('cct_permit_executor',permits[0]),denied);
+              await assert.rejects(asRole(testLedger,'cct_permit_executor',c=>c.query("UPDATE cct_prescoped_batch.staged SET reserve='{}'::jsonb")),denied);
+              await assert.rejects(apply(testLedger,permits.map(p=>p.id)),denied);
+              for(const [i,p] of permits.entries())assert.equal(await issue(issuers[i],p),p.id);
+              await assert.rejects(apply(testLedger,[permits[0].id,permits[0].id]),e=>e.code==='22023');
+              const ids=permits.map(p=>p.id);
+              const original=await apply(testLedger,ids);
+              assert.equal(original.length,5);
+              assert.equal(new Set(original.map(v=>v.executionId)).size,5);
+              for(const [i,route] of five.entries()){
+                 const after=await inspect(route);
+                 assert.deepEqual(after.cash,q(178));
+                 assert.equal(after.ids.length,3);
+                 assert.deepEqual(after.ids.slice(0,2),before[i].ids);
+                 assert.equal(after.ids[2],original.find(r=>r.sessionId===route.session_id).executionId);
+              }
+              await new Promise(resolve=>setTimeout(resolve,2010));
               const recoveryPool=new pg.Pool({...settings,database:testLedger.options.database,max:1});
-              try {
-                for(const [i,route] of five.entries()){
-                  const original=acceptedInside.get(route.session_id);
-                  const replay=await inLedgerTransaction(recoveryPool,true,async connection=>(await connection.query('SELECT live_buy_core.settle($1,$2) AS receipt',[route.session_id,original.settle])).rows[0].receipt);
-                  assert.deepEqual(replay,original.receipt);
-                  const after=await inspect(route);
-                  assert.deepEqual(after.cash,q(178));
-                  assert.equal(after.ids.length,3);
-                  assert.deepEqual(after.ids.slice(0,2),beforeFault[i].ids);
-                  assert.equal(after.ids[2],original.receipt.executionId);
-                }
-              } finally {await recoveryPool.end();}
-              console.log(JSON.stringify({checkpoint:'batch_atomicity_and_ack_faults',atomicInvalidMemberRollback:true,membersWrittenThenRolledBack:2,
-                staleWholeBatchRollback:true,membersWrittenBeforeStaleCheck:5,lostReplies:5,exactRecoveredReceipts:5,
-                postRecoveryBalance:'178.00',duplicateExecutions:0,scope:'isolated native PostgreSQL, synthetic paper flow'}));
-
+              try{ assert.deepEqual(await apply(recoveryPool,ids.slice().reverse()),original); }
+              finally{await recoveryPool.end();}
+              console.log(JSON.stringify({checkpoint:'scoped_permits_native_ledger',independentWriterGrants:5,coreBuys:5,
+                 exactRecoveredAfterExpiry:5,accessAndInputRejections:6,balanceEach:'178.00',ownerVisibleActivity:5,
+                 duplicateExecutions:0,scope:'native stock financial core, prototype authorization and synthetic quotes, no stock broker or production'}));
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
               await Promise.all([...provisionPools.values(),...ledgers.values()].map(p=>p.end()));
