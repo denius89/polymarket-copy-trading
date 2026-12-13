@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         batch: [5]
-        receipt_readback: [inline, deferred]
+        readback_order: [inline-first, deferred-first]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -27,7 +27,7 @@ jobs:
       CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
       CCT_CORE_VARIANT: coalesced
       CCT_BATCH_SIZE: ${{ matrix.batch }}
-      CCT_RECEIPT_READBACK: ${{ matrix.receipt_readback }}
+      CCT_READBACK_ORDER: ${{ matrix.readback_order }}
       PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
       DB_CONTAINER: cct-synthetic-native-pg
       GIT_TERMINAL_PROMPT: '0'
@@ -216,6 +216,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           dir="$RUNNER_TEMP/cct-native"
+          cat > "$dir/start-disposable-db.sh" <<'CCT_START_DISPOSABLE'
+          set -Eeuo pipefail
+          dir="$RUNNER_TEMP/cct-native"
           install -d -m 0777 "$dir/socket"
           args=(run -d --name "$DB_CONTAINER" --network none
             --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
@@ -237,7 +240,9 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Verify scoped batch fault isolation and synthetic cohort reads
+          CCT_START_DISPOSABLE
+          bash "$dir/start-disposable-db.sh"
+      - name: Compare both readback modes on this same runner with fresh PostgreSQL
         run: |
           set -Eeuo pipefail
           umask 077
@@ -1198,7 +1203,20 @@ jobs:
           }catch(e){console.error(JSON.stringify({error:e.name,stage:phase,code:e.code,message:e.message?.slice(0,210)}));process.exitCode=1}
           finally{await apiPool?.end();await owner?.end();await admin.end().catch(()=>{});}
           CCT_ROUTED
-          "$node" ./cct-routed-receipt-test.mjs | tee "$dir/check-result-routed.json"
+          case "$CCT_READBACK_ORDER" in
+            inline-first) first=inline; second=deferred ;;
+            deferred-first) first=deferred; second=inline ;;
+            *) echo "Unexpected readback order" >&2; exit 1 ;;
+          esac
+          printf 'Running first mode: %s\n' "$first"
+          CCT_RECEIPT_READBACK="$first" "$node" ./cct-routed-receipt-test.mjs | tee "$dir/check-result-routed-$first.json"
+          # The second pass starts from a newly initialized isolated container.
+          # No database, role, or prior receipt is carried forward.
+          docker rm -fv "$DB_CONTAINER" >/dev/null
+          bash "$dir/start-disposable-db.sh"
+          printf 'Running second mode: %s\n' "$second"
+          CCT_RECEIPT_READBACK="$second" "$node" ./cct-routed-receipt-test.mjs | tee "$dir/check-result-routed-$second.json"
+          printf '{"checkpoint":"same_runner_readback_pair_completed","order":"%s","first":"%s","second":"%s"}\n' "$CCT_READBACK_ORDER" "$first" "$second"
       - name: Remove disposable database and volumes
         if: always()
         run: docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
