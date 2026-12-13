@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        core: [stock, coalesced]
+        writers: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -24,7 +24,8 @@ jobs:
         shell: bash
     env:
       CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
-      CCT_CORE_VARIANT: ${{ matrix.core }}
+      CCT_CORE_VARIANT: coalesced
+      CCT_LEDGER_WRITERS: ${{ matrix.writers }}
       PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
       DB_CONTAINER: cct-synthetic-native-pg
       GIT_TERMINAL_PROMPT: '0'
@@ -97,7 +98,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Measure native fixture cohort commit time and verify all owner reads
+      - name: Measure cohort headroom with book age and delayed holds
         run: |
           set -Eeuo pipefail
           umask 077
@@ -598,13 +599,17 @@ jobs:
               let completeBarriers=0;
               const plans=new Map(), slots=new Map();
               const samples=[],holdBoundaries=[];
+              const writerCount=Number(process.env.CCT_LEDGER_WRITERS);
+              assert.ok(writerCount===1||writerCount===2);
+              let nativeSerializationRetries=0;
+              const delayMs=ms=>new Promise(r=>setTimeout(r,ms));
               for(const route of storedRoutes){
                 const t=exactTargets.get(route.session_id);
                 const index=Number(t.wallet!==seedProfiles[0].wallet);
                 const d={sessionId:t.session_id,ownerId:t.owner_id,signalId:String(101+index),sourceKey:(index?'b':'a').repeat(64),
                   executionKey:(index?'d':'c').repeat(64),lease:randomUUID(),issuer:{ledgerId:route.ledger_id},writer:{ledgerId:route.ledger_id},target:t};
                 const v=byGroup.get(index)??[];v.push(d);byGroup.set(index,v);
-                if(!slots.has(route.ledger_id))slots.set(route.ledger_id,bounded(1));
+                if(!slots.has(route.ledger_id))slots.set(route.ledger_id,bounded(writerCount));
               }
               const pendingByGroup=Array.from(byGroup.entries()).map(async([index,targets])=>{
                 const assignedLedger=targets[0].writer.ledgerId;
@@ -617,7 +622,7 @@ jobs:
                   writeSlot:slots.get(assignedLedger),
                   quote:async d=>({sessionId:d.sessionId,ownerId:d.ownerId,signalId:d.signalId,sourceKey:d.sourceKey,executionKey:d.executionKey,
                     lease:d.lease,generation:0,ledgerId:assignedLedger,settleId:randomUUID(),bookRef:'fixture-shared-book-'+index,
-                    bookDigest:(index?'f':'e').repeat(64),sourceAtMs:start,receivedAtMs:start,expiresAtMs:start+maxCommitAge}),
+                    bookDigest:(index?'f':'e').repeat(64),sourceAtMs:start-150,receivedAtMs:start-110,expiresAtMs:start-150+maxCommitAge}),
                   hold:async t=>{
                     const r=await db.query(`INSERT INTO cct_group_fixture.held(signal_id,session_id,ticket)
                         SELECT $1,s.session_id,$5::jsonb FROM pm_route.sessions s WHERE (s.session_id,s.owner_id,s.ledger_id)=($2,$3,$4)
@@ -627,6 +632,7 @@ jobs:
                   readHeld:async(signal,ids)=>{
                     const r=await db.query('SELECT ticket FROM cct_group_fixture.held WHERE signal_id=$1 AND session_id=ANY($2::uuid[]) ORDER BY session_id',[signal,ids]);
                     assert.equal(r.rows.length,50);
+                    await delayMs(75);
                     barrierState.ready=true;completeBarriers++;holdBoundaries.push(Date.now()-start);
                     return r.rows.map(x=>x.ticket);
                   },
@@ -638,14 +644,15 @@ jobs:
                       sizingRevisionId:d.target.settings_revision_id,admissionRevisionId:d.target.settings_revision_id,evidenceRef:'cohort-timed-fixture',
                       desiredNotional:q(10),fullQuantity:q(20),quantityStep:q(1,1000000),priceCap:q(1,2),feeCashBound:q(1,5),delayMs:'0'};
                     const sample={}; samples.push(sample);const txTime=performance.now();
-                    const [settle,stored]=await inLedgerTransaction(ledger,true,async connection=>{
+                    const confirmationId=randomUUID(),fillId=randomUUID();
+                    const attempt=()=>inLedgerTransaction(ledger,true,async connection=>{
                       let stageStart=performance.now();
                       const pending=(await connection.query('SELECT live_buy_core.reserve($1,$2) AS reply',[d.sessionId,req])).rows[0].reply;
                       sample.reserve=performance.now()-stageStart;
                       assert.equal(pending.intentId,intentId);
                       const ms=(await connection.query("SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2",[d.sessionId,intentId])).rows[0].ms;
-                      const settle={commandId:t.settleId,intentId,expectedVersion:'4',confirmationId:randomUUID(),evidenceRef:req.evidenceRef,
-                        fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(20),quantityFee:q(0),cashFee:q(0),executedAt:new Date(Number(ms)).toISOString()}]};
+                      const settle={commandId:t.settleId,intentId,expectedVersion:'4',confirmationId,evidenceRef:req.evidenceRef,
+                        fills:[{fillId,price:q(1,2),quantityGross:q(20),quantityFee:q(0),cashFee:q(0),executedAt:new Date(Number(ms)).toISOString()}]};
                       stageStart=performance.now();
                       const stored=(await connection.query('SELECT live_buy_core.settle($1,$2) AS reply',[d.sessionId,settle])).rows[0].reply;
                       sample.settle=performance.now()-stageStart;stageStart=performance.now();
@@ -655,6 +662,13 @@ jobs:
                       if(Number(guard.nowms)+finalSlack>t.expiresAtMs)throw new Error('FIXTURE_FRESHNESS_GUARD');
                       return [settle,stored];
                     });
+                    let committed;
+                    for(let n=0;n<3;n++){
+                      if(Date.now()+finalSlack>=t.expiresAtMs)throw new Error('FIXTURE_RETRY_DEADLINE');
+                      try{committed=await attempt();break;}
+                      catch(e){if(n===2||e.code!=='40001'||!/^could not serialize access\b/.test(e.message))throw e;nativeSerializationRetries++;}
+                    }
+                    const [settle,stored]=committed;
                     sample.transaction=performance.now()-txTime;
                     plans.set(d.sessionId,{settle,stored,ledger});
                     const row=(await ledger.query("SELECT id,ceil(extract(epoch FROM pg_xact_commit_timestamp(xmin))*1000)::bigint AS ms FROM live_buy_core.executions WHERE session_id=$1 AND command_id=$2",[d.sessionId,t.settleId])).rows[0];
@@ -675,7 +689,7 @@ jobs:
               const summarize=k=>values.length?Math.max(...values.map(v=>v[k])):null;
               const pct=(rows,p)=>{const a=rows.filter(v=>Number.isFinite(v)).sort((a,b)=>a-b);return a.length?Math.round(a[Math.min(a.length-1,Math.ceil(p*a.length)-1)]*10)/10:null;};
               const phaseTiming=Object.fromEntries(['reserve','settle','integrity','transaction'].map(k=>[k,{p50:pct(samples.map(v=>v[k]),0.5),p95:pct(samples.map(v=>v[k]),0.95),n:samples.filter(v=>Number.isFinite(v[k])).length}]));
-              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
+              console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,writerCount,syntheticBookAgeOffsetMs:150,syntheticHoldDelayMs:75,nativeSerializationRetries,holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
                 observedCommits:values.length,maxFromSignalMs:summarize('fromSignalMs'),maxBookAgeMs:summarize('bookAgeMs'),
                 scope:'native core transaction timestamps, fixture quotes and guards, not stock broker or production'}));
               assert.ok(values.length>0&&values.length<=100);
@@ -699,7 +713,7 @@ jobs:
                 assert.equal(ids.length,p?2:1);
                 assert.deepEqual(ownActivity.body.items.map(v=>v.executionId),ids);
               }
-              console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',variant:process.env.CCT_CORE_VARIANT,positionsAndHistory:100,exactReplay:plans.size,capacityGate:values.length===100,correctlyRejected:100-values.length,balancePerAccount:values.length===100?'180.00':'180.00 committed / 190.00 rejected',duplicateExecutions:0}));
+              console.log(JSON.stringify({checkpoint:'concurrent_fixture_cohort_reads_passed',variant:process.env.CCT_CORE_VARIANT,writerCount,positionsAndHistory:100,exactReplay:plans.size,capacityGate:values.length===100,correctlyRejected:100-values.length,balancePerAccount:values.length===100?'180.00':'180.00 committed / 190.00 rejected',duplicateExecutions:0}));
 
               console.log(JSON.stringify({status:'PASS',scope:'C06 → stock native export and imported ledger → fixture core BUY → stock HTTP session and archive',polymarketSessions:2,assignedLedgers:2,limitlessNotAssigned:true,verifiedOriginalReceipts:true,positions:2,archived:2,eachAvailable:'190',duplicates:0,negativeControls:['not yet provisioned','foreign owner','missing ledger','wrong ledger']}));
             } finally {
