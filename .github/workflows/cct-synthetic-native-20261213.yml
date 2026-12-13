@@ -744,7 +744,23 @@ jobs:
               const finalSlack=25;
               let completeBarriers=0;
               const plans=new Map(), slots=new Map();
-              const samples=[],holdBoundaries=[],batchStats=[];
+              const samples=[],holdBoundaries=[],batchStats=[],attemptStats=[];
+              function timedLedger(ledger, timing){
+                return {async connect(){
+                  timing.stage='poolAcquire';
+                  const acquired=performance.now(), client=await ledger.connect();
+                  timing.poolAcquire=performance.now()-acquired;
+                  return {async query(...args){
+                    const sql=args[0];
+                    const key=sql==='BEGIN ISOLATION LEVEL SERIALIZABLE'?'begin':sql==='COMMIT'?'commitCommand':null;
+                    if(!key)return client.query(...args);
+                    timing.stage=key;
+                    const t=performance.now();
+                    try{return await client.query(...args);}
+                    finally{timing[key]=performance.now()-t;}
+                  },release(...args){return client.release(...args);}};
+                }};
+              }
               const batchSize=Number(process.env.CCT_BATCH_SIZE);
               assert.ok(batchSize===1||batchSize===5);
               const receiptReadback=process.env.CCT_RECEIPT_READBACK;
@@ -760,27 +776,36 @@ jobs:
                     const group=queue.splice(0,batchSize),started=performance.now();
                     for(const member of group)member.timing.queueWait=started-member.queuedAt;
                     const expires=Math.min(...group.map(x=>x.expires));
+                    const timing={stage:'beforeBegin'};
                     try{
                       if(Date.now()+finalSlack>=expires)throw new Error('FIXTURE_RETRY_DEADLINE');
-                      const results=await inLedgerTransaction(ledger,true,async c=>{
+                      const results=await inLedgerTransaction(timedLedger(ledger,timing),true,async c=>{
+                        timing.stage='commands';
+                        const commandsStarted=performance.now();
                         const values=[];
                         for(const member of group){
                           if(Date.now()+finalSlack>=expires)throw new Error('FIXTURE_FRESHNESS_GUARD');
                           values.push(await member.run(c));
                         }
+                        timing.commands=performance.now()-commandsStarted;
+                        timing.stage='constraints';
                         const checkStarted=performance.now();
-                        await c.query('SET CONSTRAINTS ALL IMMEDIATE');
-                        const checkMs=performance.now()-checkStarted;
+                        try{await c.query('SET CONSTRAINTS ALL IMMEDIATE');}
+                        finally{timing.constraints=performance.now()-checkStarted;}
+                        const checkMs=timing.constraints;
+                        timing.stage='freshnessAfterConstraints';
+                        timing.slackAfterConstraints=expires-Date.now();
                         const guard=(await c.query("SELECT ceil(extract(epoch FROM clock_timestamp())*1000)::bigint AS nowms")).rows[0];
                         if(Number(guard.nowms)+finalSlack>expires)throw new Error('FIXTURE_FRESHNESS_GUARD');
                         return {values,checkMs};
                       });
                       const elapsed=performance.now()-started;
-                      batchStats.push({n:group.length,checkMs:results.checkMs,elapsed});
+                      batchStats.push({n:group.length,checkMs:results.checkMs,elapsed,...timing});
+                      timing.stage='committed';
                       if(loseAcknowledgement)throw new Error('FIXTURE_ACK_LOST_AFTER_COMMIT');
                       group.forEach((v,i)=>v.resolve(results.values[i]));
                     }catch(error){ group.forEach(v=>v.reject(error)); }
-                    finally{busy=false;drain();}
+                    finally{attemptStats.push({n:group.length,...timing});busy=false;drain();}
                   });
                 }
                 return (expires,run,timing={})=>new Promise((resolve,reject)=>{queue.push({expires,run,resolve,reject,timing,queuedAt:performance.now()});drain();});
@@ -887,6 +912,13 @@ jobs:
               const summarize=k=>values.length?Math.max(...values.map(v=>v[k])):null;
               const pct=(rows,p)=>{const a=rows.filter(v=>Number.isFinite(v)).sort((a,b)=>a-b);return a.length?Math.round(a[Math.min(a.length-1,Math.ceil(p*a.length)-1)]*10)/10:null;};
               const phaseTiming=Object.fromEntries(['reserve','settle','integrity','queueWait','transaction'].map(k=>[k,{p50:pct(samples.map(v=>v[k]),0.5),p95:pct(samples.map(v=>v[k]),0.95),n:samples.filter(v=>Number.isFinite(v[k])).length}]));
+              assert.ok(batchStats.length>0&&batchStats.every(x=>Number.isFinite(x.commitCommand)&&Number.isFinite(x.constraints)));
+              const phases=['poolAcquire','begin','commands','constraints','commitCommand','slackAfterConstraints'];
+              const detail=Object.fromEntries(phases.map(k=>[k,{p50:pct(batchStats.map(v=>v[k]),0.5),p95:pct(batchStats.map(v=>v[k]),0.95),n:batchStats.filter(v=>Number.isFinite(v[k])).length}]));
+              const outcomes=Object.fromEntries([...new Set(attemptStats.map(v=>v.stage))].map(k=>[k,attemptStats.filter(v=>v.stage===k).reduce((a,v)=>a+v.n,0)]));
+              console.log(JSON.stringify({checkpoint:'native_commit_phase_split',receiptReadback,detail,outcomes,observedCommits:values.length,
+                tightestSuccessfulSlackMs:Math.min(...batchStats.map(v=>v.slackAfterConstraints)),guardMs:finalSlack,
+                scope:'driver round trips on native test PostgreSQL; commitCommand is not isolated WAL fsync time'}));
               console.log(JSON.stringify({checkpoint:'concurrent_fixture_holds_postgres_metrics',variant:process.env.CCT_CORE_VARIANT,batchSize,receiptReadback,readbackQueries:receiptReadMs.length,readbackP95Ms:pct(receiptReadMs,0.95),syntheticBookAgeOffsetMs:150,syntheticHoldDelayMs:75,committedSqlTransactions:batchStats.length,checkMsPerCommittedTransactionP95:pct(batchStats.map(v=>v.checkMs),0.95),commitTxP95:pct(batchStats.map(v=>v.elapsed),0.95),holdBoundaries,phaseTiming,barriers:completeBarriers,report:reports,dbCommits:allStored,
                 observedCommits:values.length,maxFromSignalMs:summarize('fromSignalMs'),maxBookAgeMs:summarize('bookAgeMs'),
                 scope:'native core transaction timestamps, fixture quotes and guards, not stock broker or production'}));
