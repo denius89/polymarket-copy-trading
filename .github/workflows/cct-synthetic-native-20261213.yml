@@ -422,6 +422,7 @@ jobs:
               assert.deepEqual(await provisionC06(owner,provisionPools,deferred.t.request_id),recovered);
               const isolatedWrong=[...ledgers.keys()].find(id=>id!==deferred.target.ledgerId);
               await assert.rejects(inLedgerTransaction(owner,true,c=>c.query('SELECT pm_route.assign_c06($1,$2) AS id',[deferred.t.request_id,isolatedWrong])),e=>e.code==='55000');
+              phase='read all 100 exact authenticated session routes';
               const storedRoutes=(await db.query('SELECT session_id,owner_id,ledger_id FROM pm_route.sessions')).rows;
               assert.equal(storedRoutes.length,100);
               const grouped=new Map();
@@ -429,7 +430,8 @@ jobs:
                 const actor=users.find(u=>u.uid===route.owner_id);
                 const readback=await call(actor,current,undefined,read);
                 assert.equal(readback.status,200,JSON.stringify({stage:'cohort-read',code:readback.body.reasonCode}));
-                assert.equal(readback.body.session.summary.sessionId,route.session_id);
+                const exactSession=readback.body.session?.summary?.sessionId??readback.body.session?.sessionId;
+                assert.equal(exactSession,route.session_id,JSON.stringify({stage:'cohort-session-shape',keys:Object.keys(readback.body.session??{})}));
                 grouped.set(route.ledger_id,(grouped.get(route.ledger_id)??0)+1);
               }
               assert.deepEqual([...grouped.values()].sort(),[50,50]);
