@@ -69,7 +69,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Profile stock financial writes for two cohorts
+      - name: Compare one, two and eight parallel financial writers
         run: |
           set -Eeuo pipefail
           umask 077
@@ -87,7 +87,10 @@ jobs:
 
           const socket=process.env.CCT_SMOKE_SOCKET;
           assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket');
-          const config={host:socket,database:'pilot_trial_local',port:5432,user:'postgres',connectionTimeoutMillis:1500};
+          const workers=Number(process.env.CCT_CORE_WRITERS);
+          const database=new Map([[1,'cct_core_sweep_one'],[2,'cct_core_sweep_two'],[8,'cct_core_sweep_eight']]).get(workers);
+          assert.ok(database);
+          const config={host:socket,database,port:5432,user:'postgres',connectionTimeoutMillis:1500};
           const pool=new pg.Pool({...config,max:9});
           const Q=(n,d=1)=>({n:String(n),d:String(d)});
           const cohorts=['synthetic-a','synthetic-b'];
@@ -145,8 +148,14 @@ jobs:
           function p95(list,key){const x=list.map(r=>r[key]).sort((a,b)=>a-b);return x.length?Math.round(x[Math.ceil(x.length*.95)-1]):null;}
 
           try{
+            const setup=new pg.Client({...config,database:'pilot_trial_local'});
+            await setup.connect();
+            try{
+              assert.equal((await setup.query("SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')='' AS isolated")).rows[0].isolated,true);
+              await setup.query('CREATE DATABASE '+database);
+            }finally{await setup.end();}
             assert.deepEqual(rows(await pool.query("SELECT current_database() AS db,current_setting('server_version_num') AS version,inet_server_addr() IS NULL AS unix,current_setting('listen_addresses') = '' AS isolated")),
-                             [{db:'pilot_trial_local',version:'170012',unix:true,isolated:true}]);
+                             [{db:database,version:'170012',unix:true,isolated:true}]);
             for(const name of ['001-core.sql','002-state.sql','003-write.sql','004-integrity.sql']) await pool.query(await readFile('./core/'+name,'utf8'));
             const admin=await pool.connect();
             try{
@@ -162,7 +171,7 @@ jobs:
             for(let wave=0;wave<2;wave++){
               let next=0;
               const outcomes=[];
-              const clients=await Promise.all(Array.from({length:8},()=>pool.connect()));
+              const clients=await Promise.all(Array.from({length:workers},()=>pool.connect()));
               const observed=Date.now(), begin=performance.now();
               await Promise.all(clients.map(async connection=>{
                 try{
@@ -203,11 +212,13 @@ jobs:
             assert.deepEqual(rows(await pool.query('SELECT count(*)::int AS executions,count(DISTINCT (session_id,intent_id))::int AS distinct_intents FROM live_buy_core.executions'))[0],audit);
             console.log(JSON.stringify({status:'COMPLETE',scope:'stock financial core only; synthetic book, no order collector or production throughput claim',
               releaseGateMetInCore:report.every(w=>w.committed===100&&w.late===0&&w.commitWithin30Seconds===100),
-              writers:8,preexistingPurchases:100,duplicatesAfterReplay:0,unknown,report}));
+              writers:workers,preexistingPurchases:100,duplicatesAfterReplay:0,unknown,report}));
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,message:e.message?.slice(0,200)}));process.exitCode=1}
           finally{await pool.end()}
           CCT_TEST
-          "$node" ./cct-financial-core.mjs | tee "$dir/check-result.json"
+          for writers in 1 2 8; do
+            CCT_CORE_WRITERS="$writers" "$node" ./cct-financial-core.mjs | tee "$dir/check-result-$writers.json"
+          done
           printf '%s\n' 'Financial-core diagnostic only. This job does not certify the integrated release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable database and volumes
         if: always()
