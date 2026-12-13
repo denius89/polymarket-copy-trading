@@ -69,7 +69,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Measure authoritative commit time with exact-key retries
+      - name: Compare a single book with shared refreshed synthetic books
         run: |
           set -Eeuo pipefail
           umask 077
@@ -88,7 +88,7 @@ jobs:
            'receipts','reservation_events','scopes','snapshots'
           ];
           BEGIN
-           IF current_database() NOT IN ('cct_core_coalesced_one','cct_core_coalesced_two')
+           IF current_database() NOT IN ('cct_core_rolling_two','cct_core_coalesced_two')
               OR inet_server_addr() IS NOT NULL OR current_setting('listen_addresses')<>''
               OR EXISTS (SELECT FROM live_buy_core.scopes)
               OR EXISTS (SELECT FROM pg_namespace WHERE nspname IN ('polygon','polygon_buy','limitless_buy'))
@@ -169,8 +169,8 @@ jobs:
           const socket=process.env.CCT_SMOKE_SOCKET;
           assert.ok(process.env.RUNNER_TEMP && socket===process.env.RUNNER_TEMP+'/cct-native/socket');
           const candidate=process.env.CCT_CORE_VARIANT;
-          const workers=candidate==='one'?1:2;
-          const database=new Map([['one','cct_core_coalesced_one'],['retry2','cct_core_coalesced_two']]).get(candidate);
+          const workers=2;
+          const database=new Map([['fixed','cct_core_coalesced_two'],['rolling','cct_core_rolling_two']]).get(candidate);
           assert.ok(database);
           const config={host:socket,database,port:5432,user:'postgres',connectionTimeoutMillis:1500};
           const pool=new pg.Pool({...config,max:9});
@@ -182,16 +182,19 @@ jobs:
           let forbiddenBookAgeMs=2000;
           const commitBudgetMs=100;
 
-          async function purchase(client, account, observedAt, wave, previousPlan=null){
-            if(Date.now()>=observedAt+forbiddenBookAgeMs-commitBudgetMs)return {status:'expired_before_reserve',admitted:false};
+          async function purchase(client, account, observedAt, wave, previousPlan=null, offer={bookAt:observedAt,price:Q(49,100),sequence:0}){
+            assert.ok(offer.bookAt>=observedAt && offer.bookAt<=Date.now());
+            const expires=Math.min(offer.bookAt+forbiddenBookAgeMs,observedAt+30000);
+            if(BigInt(offer.price.n)*2n>BigInt(offer.price.d))return {status:'price_outside_cap',admitted:false};
+            if(Date.now()>=expires-commitBudgetMs)return {status:'expired_before_reserve',admitted:false};
             const rev=randomUUID(), intentId=randomUUID(), executionId=randomUUID();
             const version=1+2*account.commits;
             const conditionId='synthetic-condition-'+account.trader,tokenId='synthetic-token-'+account.trader;
             const request=previousPlan?.request??{commandId:randomUUID(),intentId,observationId:randomUUID(),expectedVersion:String(version),
-              conditionId,tokenId,sizingRevisionId:rev,admissionRevisionId:rev,evidenceRef:'synthetic-financial-isolation:'+wave+':'+account.trader,
+              conditionId,tokenId,sizingRevisionId:rev,admissionRevisionId:rev,evidenceRef:'synthetic-financial-isolation:'+wave+':'+account.trader+':'+offer.sequence,
               desiredNotional:Q(10),fullQuantity:Q(20),quantityStep:Q(1,1000000),priceCap:Q(1,2),feeCashBound:Q(1,5),delayMs:'0'};
             const settle=previousPlan?.settle??{commandId:executionId,intentId,expectedVersion:String(version+1),confirmationId:randomUUID(),
-              evidenceRef:request.evidenceRef,fills:[{fillId:randomUUID(),price:Q(49,100),quantityGross:Q(20),quantityFee:Q(0),cashFee:Q(1,10)}]};
+              evidenceRef:request.evidenceRef,fills:[{fillId:randomUUID(),price:offer.price,quantityGross:Q(20),quantityFee:Q(0),cashFee:Q(1,10)}]};
             let phase='begin',admitted=false;
             const started=performance.now();
             await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -212,14 +215,14 @@ jobs:
               await client.query('SET CONSTRAINTS ALL IMMEDIATE');
               const integrityMs=performance.now()-integrityStart;
               const [{fresh,xid}]=rows(await client.query("SELECT clock_timestamp()+$2::int*interval '1 millisecond'<$1::timestamptz AS fresh,pg_current_xact_id()::text AS xid",
-                [new Date(observedAt+forbiddenBookAgeMs),commitBudgetMs]));
+                [new Date(expires),commitBudgetMs]));
               assert.match(xid,/^[0-9]{1,10}$/);
               if(!fresh){await client.query('ROLLBACK');return {status:'expired_before_commit',admitted};}
               phase='commit';
               const commitStart=performance.now();
               await client.query('COMMIT');
               account.commits++;
-              return {status:'committed',admitted,xid,ackAgeMs:Date.now()-observedAt,latencyMs:performance.now()-started,
+              return {status:'committed',admitted,xid,bookAt:offer.bookAt,ackAgeMs:Date.now()-offer.bookAt,latencyMs:performance.now()-started,
                       reserveMs,settleMs,integrityMs,commitMs:performance.now()-commitStart,recorded,settle,account};
             }catch(e){
               await client.query('ROLLBACK');
@@ -290,22 +293,46 @@ jobs:
             assert.deepEqual([await readState(auditSession),await readState(otherSession)],unchanged);
             assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
             assert.equal((await pool.query("SELECT current_setting('track_commit_timestamp') AS enabled")).rows[0].enabled,'on');
+            const testClient=await pool.connect();
+            try{
+              const original=await readState(people[0].sid);
+              const oldSignal=Date.now()-2500;
+              assert.equal((await purchase(testClient,people[0],oldSignal,'stale-control')).status,'expired_before_reserve');
+              const t=Date.now();
+              assert.equal((await purchase(testClient,people[0],t,'price-control',null,{bookAt:t,price:Q(51,100),sequence:0})).status,'price_outside_cap');
+              assert.deepEqual(await readState(people[0].sid),original);
+            }finally{testClient.release();}
             const report=[], commits=[];
             for(let wave=0;wave<2;wave++){
               let next=0;
               const outcomes=[];
               const clients=await Promise.all(Array.from({length:workers},()=>pool.connect()));
               const observed=Number(rows(await pool.query('SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms'))[0].ms),begin=performance.now();
+              const books=new Map();
+              const flags=['synthetic-a','synthetic-b'];
+              function selectBook(trader){
+                // A shared synthetic stream issues at most one snapshot per trader and epoch.
+                // No new timestamp is assigned to an existing book and the signal deadline is fixed.
+                const intervalMs=250;
+                const sequence=candidate==='rolling'?Math.max(0,Math.floor((Date.now()-observed)/intervalMs)):0;
+                const key=flags[trader]+':'+sequence;
+                if(!books.has(key)){
+                  const price=[Q(49,100),Q(97,200),Q(1,2)][(trader+sequence)%3];
+                  books.set(key,Object.freeze({bookAt:observed+sequence*intervalMs,price:Object.freeze(price),sequence}));
+                }
+                return books.get(key);
+              }
               await Promise.all(clients.map(async connection=>{
                 try{
                   while(next<people.length){
                     const a=people[next++];
-                    let result=await purchase(connection,a,observed,wave+1), retries=0, everAdmitted=result.admitted;
-                    while(candidate==='retry2' && result.status==='engine_serialization' && retries<4 && Date.now()+38<observed+forbiddenBookAgeMs){
+                    const offer=selectBook(a.trader);
+                    let result=await purchase(connection,a,observed,wave+1,null,offer), retries=0, everAdmitted=result.admitted;
+                    while(result.status==='engine_serialization' && retries<4 && Date.now()+38<Math.min(offer.bookAt+forbiddenBookAgeMs,observed+30000)){
                       const plan=result.retryPlan;
                       retries++;
                       await delay(4+retries*6+(a.trader+wave)%3);
-                      result=await purchase(connection,a,observed,wave+1,plan);
+                      result=await purchase(connection,a,observed,wave+1,plan,offer);
                       everAdmitted||=result.admitted;
                     }
                     outcomes.push({...result,admitted:everAdmitted,group:a.trader,retries});
@@ -320,7 +347,8 @@ jobs:
               const stamps=new Map(commitTimes.rows.map(r=>[r.x,r.ms]));
               for(const result of committed){
                 assert.ok(stamps.get(result.xid),'PostgreSQL commit timestamp must not be missing');
-                result.bookAgeMs=Number(stamps.get(result.xid))-observed;
+                result.bookAgeMs=Number(stamps.get(result.xid))-result.bookAt;
+                result.signalAgeMs=Number(stamps.get(result.xid))-observed;
                 assert.ok(Number.isInteger(result.bookAgeMs) && result.bookAgeMs>=0);
               }
               const failures={};
@@ -331,8 +359,9 @@ jobs:
                 const sub=outcomes.filter(x=>x.group===index); assert.equal(sub.length,50);
                 return {trader,received:50,reservePassed:sub.filter(x=>x.admitted).length,committed:sub.filter(x=>x.status==='committed').length};
               });
-              report.push({wave:wave+1,received:100,committed:committed.length,commitWithin30Seconds:committed.filter(x=>x.bookAgeMs<=30000).length,
-                late,lateAck,attemptRetries:outcomes.reduce((a,r)=>a+r.retries,0),committedAfterRetry:committed.filter(r=>r.retries>0).length,elapsedMs,cohorts:sections,failures,
+              report.push({wave:wave+1,received:100,committed:committed.length,commitWithin30Seconds:committed.filter(x=>x.signalAgeMs<=30000).length,
+                late,lateAck,attemptRetries:outcomes.reduce((a,r)=>a+r.retries,0),committedAfterRetry:committed.filter(r=>r.retries>0).length,elapsedMs,cohorts:sections,failures, distinctSyntheticBooks:books.size,
+                maxSignalAgeAtCommitMs:committed.length?Math.max(...committed.map(r=>r.signalAgeMs)):null,
                 bookAgeP95Ms:p95(committed,'bookAgeMs'),maxBookAgeMs:committed.length?Math.max(...committed.map(r=>r.bookAgeMs)):null,
                 ackP95Ms:p95(committed,'ackAgeMs'),maxAckAgeMs:committed.length?Math.max(...committed.map(r=>r.ackAgeMs)):null,
                 stagesP95Ms:{reserve:p95(committed,'reserveMs'),settle:p95(committed,'settleMs'),integrity:p95(committed,'integrityMs'),commit:p95(committed,'commitMs')}});
@@ -353,13 +382,13 @@ jobs:
             assert.deepEqual(rows(await pool.query('SELECT count(*)::int AS executions,count(DISTINCT (session_id,intent_id))::int AS distinct_intents FROM live_buy_core.executions'))[0],audit);
             assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
             console.log(JSON.stringify({status:'COMPLETE',variant:candidate,scope:'financial core only; synthetic book, no order collector or production throughput claim',
-              integrityControls:['damaged second account refused','write after early validation refused','immediate constraint refusal','savepoint rollback remains valid'],
+              integrityControls:['damaged second account refused','write after early validation refused','immediate constraint refusal','savepoint rollback remains valid','stale book refused','price above cap refused'],
               releaseGateMetInCore:report.every(w=>w.committed===100&&w.late===0&&w.commitWithin30Seconds===100),
               writers:workers,preexistingPurchases:100,duplicatesAfterReplay:0,unknown,report}));
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,message:e.message?.slice(0,200)}));process.exitCode=1}
           finally{await pool.end()}
           CCT_TEST
-          for variant in one retry2; do
+          for variant in fixed rolling; do
             CCT_CORE_VARIANT="$variant" "$node" ./cct-financial-core.mjs | tee "$dir/check-result-$variant.json"
           done
           printf '%s\n' 'Financial-core diagnostic only. This job does not certify the integrated release.' >> "$GITHUB_STEP_SUMMARY"
