@@ -54,7 +54,7 @@ jobs:
             -e POSTGRES_DB=pilot_trial_local
             -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
             -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
-            -c unix_socket_permissions=0777)
+            -c unix_socket_permissions=0777 -c track_commit_timestamp=on)
           docker "${args[@]}" >/dev/null
           for i in {1..60}; do
             if [[ "$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER")" != true ]]; then
@@ -69,7 +69,7 @@ jobs:
           done
           echo "Isolated database did not start." >&2
           exit 1
-      - name: Compare serialized writes and bounded retries with full validation
+      - name: Measure authoritative commit time with exact-key retries
         run: |
           set -Eeuo pipefail
           umask 077
@@ -180,7 +180,7 @@ jobs:
           const receipt=(x)=>(x.rows[0]??{}).receipt;
           const rows=(x)=>x.rows;
           let forbiddenBookAgeMs=2000;
-          const commitBudgetMs=25;
+          const commitBudgetMs=100;
 
           async function purchase(client, account, observedAt, wave, previousPlan=null){
             if(Date.now()>=observedAt+forbiddenBookAgeMs-commitBudgetMs)return {status:'expired_before_reserve',admitted:false};
@@ -198,9 +198,9 @@ jobs:
             try{
               phase='reserve';
               const pending=receipt(await client.query('SELECT live_buy_core.reserve($1,$2) AS receipt',[account.sid,request]));
-              assert.ok(pending && typeof pending==='object');admitted=true;
+              assert.equal(pending.intentId,request.intentId);assert.equal(pending.commandId,request.commandId);admitted=true;
               const reserveMs=performance.now()-started;
-              const [{ms}]=rows(await client.query('SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2',[account.sid,intentId]));
+              const [{ms}]=rows(await client.query('SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms FROM live_buy_core.intents WHERE session_id=$1 AND id=$2',[account.sid,request.intentId]));
               if(Number(ms)>Date.now())await delay(Number(ms)-Date.now());
               settle.fills[0].executedAt=new Date(Number(ms)).toISOString();
               phase='settle';
@@ -211,13 +211,15 @@ jobs:
               const integrityStart=performance.now();
               await client.query('SET CONSTRAINTS ALL IMMEDIATE');
               const integrityMs=performance.now()-integrityStart;
-              const [{fresh}]=rows(await client.query("SELECT clock_timestamp()+$2::int*interval '1 millisecond'<$1::timestamptz AS fresh",[new Date(observedAt+forbiddenBookAgeMs),commitBudgetMs]));
+              const [{fresh,xid}]=rows(await client.query("SELECT clock_timestamp()+$2::int*interval '1 millisecond'<$1::timestamptz AS fresh,pg_current_xact_id()::text AS xid",
+                [new Date(observedAt+forbiddenBookAgeMs),commitBudgetMs]));
+              assert.match(xid,/^[0-9]{1,10}$/);
               if(!fresh){await client.query('ROLLBACK');return {status:'expired_before_commit',admitted};}
               phase='commit';
               const commitStart=performance.now();
               await client.query('COMMIT');
               account.commits++;
-              return {status:'committed',admitted,bookAgeMs:Date.now()-observedAt,latencyMs:performance.now()-started,
+              return {status:'committed',admitted,xid,ackAgeMs:Date.now()-observedAt,latencyMs:performance.now()-started,
                       reserveMs,settleMs,integrityMs,commitMs:performance.now()-commitStart,recorded,settle,account};
             }catch(e){
               await client.query('ROLLBACK');
@@ -287,12 +289,13 @@ jobs:
             }finally{correctness.release();}
             assert.deepEqual([await readState(auditSession),await readState(otherSession)],unchanged);
             assert.equal(rows(await pool.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty'))[0].n,0);
+            assert.equal((await pool.query("SELECT current_setting('track_commit_timestamp') AS enabled")).rows[0].enabled,'on');
             const report=[], commits=[];
             for(let wave=0;wave<2;wave++){
               let next=0;
               const outcomes=[];
               const clients=await Promise.all(Array.from({length:workers},()=>pool.connect()));
-              const observed=Date.now(), begin=performance.now();
+              const observed=Number(rows(await pool.query('SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms'))[0].ms),begin=performance.now();
               await Promise.all(clients.map(async connection=>{
                 try{
                   while(next<people.length){
@@ -310,17 +313,28 @@ jobs:
                 }finally{connection.release();}
               }));
               assert.equal(outcomes.length,100);
+              const elapsedMs=Math.round(performance.now()-begin);
               const committed=outcomes.filter(r=>r.status==='committed');commits.push(...committed);
+              const commitTimes=await pool.query("SELECT x,ceil(extract(epoch FROM pg_xact_commit_timestamp(x::xid))*1000)::bigint AS ms FROM unnest($1::text[]) x",
+                [committed.map(r=>r.xid)]);
+              const stamps=new Map(commitTimes.rows.map(r=>[r.x,r.ms]));
+              for(const result of committed){
+                assert.ok(stamps.get(result.xid),'PostgreSQL commit timestamp must not be missing');
+                result.bookAgeMs=Number(stamps.get(result.xid))-observed;
+                assert.ok(Number.isInteger(result.bookAgeMs) && result.bookAgeMs>=0);
+              }
               const failures={};
               for(const r of outcomes.filter(x=>x.status!=='committed'))failures[r.status]=(failures[r.status]??0)+1;
               const late=committed.filter(x=>x.bookAgeMs>forbiddenBookAgeMs).length;
+              const lateAck=committed.filter(x=>x.ackAgeMs>forbiddenBookAgeMs).length;
               const sections=cohorts.map((trader,index)=>{
                 const sub=outcomes.filter(x=>x.group===index); assert.equal(sub.length,50);
                 return {trader,received:50,reservePassed:sub.filter(x=>x.admitted).length,committed:sub.filter(x=>x.status==='committed').length};
               });
               report.push({wave:wave+1,received:100,committed:committed.length,commitWithin30Seconds:committed.filter(x=>x.bookAgeMs<=30000).length,
-                late,attemptRetries:outcomes.reduce((a,r)=>a+r.retries,0),committedAfterRetry:committed.filter(r=>r.retries>0).length,elapsedMs:Math.round(performance.now()-begin),cohorts:sections,failures,
+                late,lateAck,attemptRetries:outcomes.reduce((a,r)=>a+r.retries,0),committedAfterRetry:committed.filter(r=>r.retries>0).length,elapsedMs,cohorts:sections,failures,
                 bookAgeP95Ms:p95(committed,'bookAgeMs'),maxBookAgeMs:committed.length?Math.max(...committed.map(r=>r.bookAgeMs)):null,
+                ackP95Ms:p95(committed,'ackAgeMs'),maxAckAgeMs:committed.length?Math.max(...committed.map(r=>r.ackAgeMs)):null,
                 stagesP95Ms:{reserve:p95(committed,'reserveMs'),settle:p95(committed,'settleMs'),integrity:p95(committed,'integrityMs'),commit:p95(committed,'commitMs')}});
             }
             const audit=rows(await pool.query('SELECT count(*)::int AS executions,count(DISTINCT (session_id,intent_id))::int AS distinct_intents FROM live_buy_core.executions'))[0];
