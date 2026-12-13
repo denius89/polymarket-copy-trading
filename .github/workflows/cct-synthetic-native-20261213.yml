@@ -168,6 +168,7 @@ jobs:
             ALTER TABLE polygon.catalog_sources DROP CONSTRAINT catalog_sources_data_origin_check;
             RESET ROLE;`);
             // Bake exactly three test-only source identities and their venues into a catalog CHECK.
+            await db.exec('BEGIN ISOLATION LEVEL SERIALIZABLE; SET CONSTRAINTS ALL DEFERRED');
             for(const t of seedProfiles){
               t.venueId=(await db.query('SELECT id FROM polygon.venues WHERE code=$1',[t.venue])).rows[0].id;
               t.sourceId=randomUUID();t.traderId=randomUUID();t.revision=randomUUID();
@@ -176,6 +177,7 @@ jobs:
               await db.query("INSERT INTO polygon.trader_revisions SELECT $1,$2,$3,$4,'Synthetic registered source','https://fixture.invalid/catalog',t,1,t,1 FROM (SELECT clock_timestamp() t) s",[t.revision,t.traderId,t.sourceId,t.venueId]);
               await db.query('INSERT INTO polygon_live.fixture_profiles VALUES($1,$2,$3,$4,$5)',[t.sourceId,t.venueId,t.traderId,t.revision,t.wallet]);
             }
+            await db.exec('COMMIT');
             assert.ok(seedProfiles.every(({sourceId,venueId})=>idPatterns.test(sourceId)&&idPatterns.test(venueId)));
             const clauses=seedProfiles.map(t=>`(id='${t.sourceId}' AND venue_id='${t.venueId}' AND data_origin='public_api')`).join(' OR ');
             const ids=seedProfiles.map(t=>`'${t.sourceId}'`).join(',');
