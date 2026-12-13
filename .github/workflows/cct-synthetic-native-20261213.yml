@@ -219,9 +219,11 @@ jobs:
           cat > "$dir/start-disposable-db.sh" <<'CCT_START_DISPOSABLE'
           set -Eeuo pipefail
           dir="$RUNNER_TEMP/cct-native"
-          install -d -m 0777 "$dir/socket"
+          socket_dir="${CCT_DB_SOCKET_DIR:-$dir/socket}"
+          case "$socket_dir" in "$dir/socket"|"$dir/socket-pass2") ;; *) exit 1 ;; esac
+          install -d -m 0777 "$socket_dir"
           args=(run -d --name "$DB_CONTAINER" --network none
-            --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
+            --mount "type=bind,source=$socket_dir,target=/var/run/postgresql"
             -e POSTGRES_DB=pilot_trial_local
             -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
             -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
@@ -328,7 +330,7 @@ jobs:
           import {baseline,loadSource} from './fixture/baseline-seat-count.mjs';
 
           const socket=process.env.CCT_SMOKE_SOCKET;
-          assert.equal(socket,process.env.RUNNER_TEMP+'/cct-native/socket');
+          assert.ok(['/socket','/socket-pass2'].map(s=>process.env.RUNNER_TEMP+'/cct-native'+s).includes(socket));
           const settings={host:socket,database:'shadow_v00',user:'postgres',port:5432,connectionTimeoutMillis:1500};
           let owner,apiPool,phase='sandbox check';
           let admin=new pg.Client({...settings,database:'pilot_trial_local'});
@@ -1213,6 +1215,7 @@ jobs:
           # The second pass starts from a newly initialized isolated container.
           # No database, role, or prior receipt is carried forward.
           docker rm -fv "$DB_CONTAINER" >/dev/null
+          export CCT_DB_SOCKET_DIR="$dir/socket-pass2" CCT_SMOKE_SOCKET="$dir/socket-pass2"
           bash "$dir/start-disposable-db.sh"
           printf 'Running second mode: %s\n' "$second"
           CCT_RECEIPT_READBACK="$second" "$node" ./cct-routed-receipt-test.mjs | tee "$dir/check-result-routed-$second.json"
