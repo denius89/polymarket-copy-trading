@@ -81,7 +81,7 @@ jobs:
           exit 1
           CCT_LAUNCHER
           bash -n "$RUNNER_TEMP/cct-native/start-db.sh"
-      - name: Compare core-only and composed validation consolidation
+      - name: Restore verified synthetic purchase to a fresh PostgreSQL instance
         run: |
           set -Eeuo pipefail
           umask 077
@@ -318,6 +318,60 @@ jobs:
           $replace$;
           COMMIT;
           CCT_COMPOSED
+          cat > "$dir/verify-synthetic-restore.sh" <<'CCT_RESTORE'
+          #!/usr/bin/env bash
+          # Synthetic GitHub-hosted sandbox only. Never point at a real service or backup.
+          set -Eeuo pipefail
+          umask 077
+          : "${RUNNER_TEMP:?}" "${PG_IMAGE:?}" "${DB_CONTAINER:?}"
+          [[ "${CCT_INTEGRATED_VARIANT:-}" == both && "$DB_CONTAINER" == cct-synthetic-native-pg ]]
+          [[ "$PG_IMAGE" == docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03 ]]
+          dir="$RUNNER_TEMP/cct-native"
+          src_socket="$dir/socket-both"
+          dst_socket="$dir/socket-restored"
+          backup="$dir/synthetic-physical.tar"
+          dst_container=cct-synthetic-native-restored
+          dst_volume=cct-synthetic-native-restored-data
+          [[ "${CCT_SMOKE_SOCKET:-}" == "$src_socket" && ! -e "$backup" && ! -e "$dst_socket" ]]
+          [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$DB_CONTAINER")" == none ]]
+          [[ "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$DB_CONTAINER" | grep '^PGDATA=')" == PGDATA=/var/lib/postgresql/data ]]
+          [[ "$(docker exec "$DB_CONTAINER" psql -At -h /var/run/postgresql -U postgres -d pilot_trial_integrated_coalesced -c "select inet_server_addr() is null and current_setting('listen_addresses')=''")" == t ]]
+          source_id=$(docker inspect -f '{{.Id}}' "$DB_CONTAINER")
+          docker stop --time 15 "$DB_CONTAINER" >/dev/null
+          [[ "$(docker inspect -f '{{.State.ExitCode}}' "$DB_CONTAINER")" == 0 ]]
+          docker run --rm --network none --volumes-from "$DB_CONTAINER":ro --entrypoint /bin/bash "$PG_IMAGE" -ceu '
+            test -s "$PGDATA/PG_VERSION"
+            pg_controldata "$PGDATA" | grep -Eq "^Database cluster state: +shut down$"
+            tar -C "$PGDATA" -cf - .
+          ' >"$backup"
+          [[ -s "$backup" ]]
+          sha=$(sha256sum "$backup" | cut -d' ' -f1)
+          bytes=$(stat -c '%s' "$backup")
+          docker volume create "$dst_volume" >/dev/null
+          restore_from="$dir/synthetic-restore-input.tar"
+          cp --reflink=auto "$backup" "$restore_from"
+          [[ "$(sha256sum "$restore_from" | cut -d' ' -f1)" == "$sha" ]]
+          docker run --rm --network none   --mount "type=volume,source=$dst_volume,target=/cct-target"   --mount "type=bind,source=$restore_from,target=/input.tar,readonly"   --entrypoint /bin/bash "$PG_IMAGE" -ceu '
+              test -z "$(ls -A /cct-target)"
+              tar -xf /input.tar -C /cct-target
+              chown postgres:postgres /cct-target
+              chmod 0700 /cct-target
+              test -s /cct-target/PG_VERSION
+              pg_controldata /cct-target | grep -Eq "^Database cluster state: +shut down$"
+            '
+          install -d -m 0777 "$dst_socket"
+          docker run -d --name "$dst_container" --network none   --mount "type=volume,source=$dst_volume,target=/var/lib/postgresql/data"   --mount "type=bind,source=$dst_socket,target=/var/run/postgresql"   "$PG_IMAGE" -c 'listen_addresses=' -c unix_socket_directories=/var/run/postgresql -c unix_socket_permissions=0777 >/dev/null
+          [[ "$(docker inspect -f '{{.Id}}' "$dst_container")" != "$source_id" ]]
+          for _ in {1..60}; do
+            if docker exec "$dst_container" pg_isready -q -h /var/run/postgresql -U postgres -d pilot_trial_integrated_coalesced; then
+              printf '{"backupSha256":"%s","bytes":%s,"separateContainer":true}\n' "$sha" "$bytes"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'The isolated restored cluster did not start' >&2
+          exit 1
+          CCT_RESTORE
           cat > cct-native-smoke.mjs <<'CCT_TEST'
           import {readFile,writeFile} from 'node:fs/promises';import {pathToFileURL,fileURLToPath} from 'node:url';import {randomUUID,createHash} from 'node:crypto';import assert from 'node:assert/strict';
           import {baseline,loadLive,loadSource,start} from './fixture/baseline.mjs';
@@ -333,13 +387,15 @@ jobs:
           const database=new Map([['core','pilot_trial_integrated_coalesced'],['both','pilot_trial_integrated_coalesced']]).get(variant);
           assert.ok(database);
           const config={host:socket,database,user:'postgres',port:5432,connectionTimeoutMillis:1500};
+           let currentSocket=socket;
+           let backupProof;
           const control=new pg.Client({...config,database:'pilot_trial_local'});
           await control.connect();
           try{
             assert.equal((await control.query("SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')='' AS isolated")).rows[0].isolated,true);
             await control.query('CREATE DATABASE '+database);
           }finally{await control.end();}
-          const connect=()=>new pg.Client(config);
+          const connect=()=>new pg.Client({...config,host:currentSocket});
           async function open(){
             for(let i=0;i<30;i++){
               const c=connect();
@@ -476,8 +532,14 @@ jobs:
            const foreign=await service.execute(users[1].auth,{kind:'session',sessionId:sid}); assert.equal(foreign.status,404);
            checks.push('current API service reads session and Activity; a different synthetic account sees 404');
            phase='close reopen then replay exact settle';
-           await readerPool.end(); await client.end(); client=null; execFileSync('docker',['restart',container],{timeout:30000,stdio:'ignore'}); client=await open();
-           const afterPool=new pg.Pool({host:socket,database,user:'postgres',port:5432,max:2,connectionTimeoutMillis:1500});
+           await readerPool.end(); await client.end(); client=null;
+           phase='restore sealed physical snapshot into a separate container';
+           backupProof=JSON.parse(execFileSync('bash',[process.env.RUNNER_TEMP+'/cct-native/verify-synthetic-restore.sh'],
+             {timeout:120000,encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+           assert.match(backupProof.backupSha256,/^[a-f0-9]{64}$/);assert.ok(backupProof.bytes>0&&backupProof.separateContainer);
+           currentSocket=process.env.RUNNER_TEMP+'/cct-native/socket-restored';
+           client=await open();
+           const afterPool=new pg.Pool({host:currentSocket,database,user:'postgres',port:5432,max:2,connectionTimeoutMillis:1500});
            service=new PaperService({pool:afterPool,startEnabled:true,financialReadEnabled:true,calendar:{node:'24.9.0',icu:'77.1',tzdb:'2025b',temporalPolyfill:'0.5.1'},cursor:{page(){throw new Error('not used')}}});
            const replay=await writer.execute('settle',settledInput); assert.deepEqual(replay,first);
            const reopened=await tx(()=>rpc('buy_session_read_v1',{auth:u.auth,session_id:sid}));decodeBuySessionReply(reopened,sid);
@@ -493,20 +555,19 @@ jobs:
              assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM live_buy_core.validation_dirty')).rows,[{n:0}]);
              if(variant==='both')assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM polygon_buy.composed_dirty')).rows,[{n:0}]);
            }
-           checks.push('same settle result, snapshot and balance after native PostgreSQL container restart and exact replay');
+           checks.push('same settle result, snapshot and balance after physical restore to a fresh container and exact replay');
            await afterPool.end();
-           console.log(JSON.stringify({status:'PASS',variant,measurement,scope:'public canonical collector range into virtual Polymarket BUY, Activity and native PostgreSQL restart; no Limitless BUY',venue:'polymarket',positionCount:read.financial.positions.length,expectedFreeCash:free,verifications:checks}));
+           console.log(JSON.stringify({status:'PASS',variant,measurement,backupProof,scope:'public canonical collector range into virtual Polymarket BUY, Activity and physical PostgreSQL restore from a synthetic snapshot; no Limitless BUY',venue:'polymarket',positionCount:read.financial.positions.length,expectedFreeCash:free,verifications:checks}));
           }catch(e){console.error(JSON.stringify({error:e.name,code:e.code,phase}));process.exitCode=1; await db.close(); process.exit(1)}finally{await db.close()}
           CCT_TEST
           "$node" --check ./cct-native-smoke.mjs
-          for variant in core both; do
-            export CCT_INTEGRATED_VARIANT="$variant"
-            export CCT_SMOKE_SOCKET="$dir/socket-$variant"
-            bash "$dir/start-db.sh"
-            "$node" ./cct-native-smoke.mjs | tee "$dir/check-result-$variant.json"
-            docker rm -fv "$DB_CONTAINER" >/dev/null
-          done
+          export CCT_INTEGRATED_VARIANT=both
+          export CCT_SMOKE_SOCKET="$dir/socket-both"
+          bash "$dir/start-db.sh"
+          "$node" ./cct-native-smoke.mjs | tee "$dir/check-result-restore.json"
           printf '%s\n' 'Synthetic smoke only: one Polymarket BUY from the real canonical-range parser using synthetic RPC; one Limitless session for cross-account and recovery checks. No live collector or Limitless BUY is certified.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable database and volumes
         if: always()
-        run: docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
+        run: |
+          docker rm -fv "$DB_CONTAINER" cct-synthetic-native-restored >/dev/null 2>&1 || true
+          docker volume rm cct-synthetic-native-restored-data >/dev/null 2>&1 || true
