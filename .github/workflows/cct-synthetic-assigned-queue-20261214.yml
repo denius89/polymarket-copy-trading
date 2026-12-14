@@ -1,0 +1,592 @@
+name: Assigned queue to ledger (isolated)
+
+on:
+  push:
+    branches:
+      - cct-synthetic-assigned-queue-20261214
+
+permissions: {}
+concurrency:
+  group: cct-synthetic-assigned-queue-20261214
+  cancel-in-progress: false
+
+jobs:
+  isolated-db:
+    if: github.repository == 'denius89/polymarket-copy-trading' && github.event_name == 'push' && github.ref == 'refs/heads/cct-synthetic-assigned-queue-20261214'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
+      PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
+      DB_CONTAINER: cct-synthetic-native-pg
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Materialize reviewed public source and dependencies
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/cct-native"
+          mkdir "$dir"
+          cd "$dir"
+          git init -q repo
+          git -C repo fetch -q --no-tags --depth=1 https://github.com/denius89/polymarket-copy-trading.git "$CANDIDATE_COMMIT"
+          test "$(git -C repo rev-parse FETCH_HEAD)" = "$CANDIDATE_COMMIT"
+          prefix=tools/staff-q06-local/kit
+          mkdir kit kit/api
+          git -C repo archive "$CANDIDATE_COMMIT" -- apps packages package.json package-lock.json | tar -xf - -C kit/api
+          git -C repo archive "$CANDIDATE_COMMIT" -- "$prefix/polygon-live-buy-compose-20261113" "$prefix/polygon-live-db-20261113" "$prefix/polygon-live-resume-db-20261113" "$prefix/staff-db" | tar -xf - -C kit --strip-components=3
+          git -C repo archive "$CANDIDATE_COMMIT" -- scripts/v00-upstream-db scripts/v00-session-db scripts/polygon-paper-db scripts/v00-email-db scripts/polygon-http-db | tar -xf - -C kit
+          mv kit/scripts kit/base-sql
+          mkdir kit/finance kit/collector
+          c=tools/oracle-collectors/sources/breakthebank
+          git -C repo archive "$CANDIDATE_COMMIT" -- "$c/personal_range.py" "$c/personal_source.py" "$c/resolver.py" "$c/source.py" "$c/maker_provenance.py" "$c/maker_core.py" "$c/rtds_provenance.py" "$c/numeric_match.py" | tar -xf - -C kit/collector --strip-components=4
+          cp -a kit/polygon-live-buy-compose-20261113/core kit/finance/
+
+          mkdir kit/delivery
+          git -C repo show "$CANDIDATE_COMMIT:tools/demo-signal-delivery/schema.sql" > kit/delivery/schema.sql
+          git -C repo show "$CANDIDATE_COMMIT:tools/demo-signal-delivery/start-outbox.sql" > kit/delivery/start-outbox.sql
+          git -C repo show "$CANDIDATE_COMMIT:tools/oracle-collectors/recovery/closed-demo-start-observer.sql" > kit/delivery/closed-demo-start-observer.sql
+          python3 - <<'CCT_SEED'
+          from pathlib import Path
+          p=Path('kit/polygon-live-buy-compose-20261113/fixture/baseline.mjs')
+          s=p.read_text()
+          token='for(let n=0;n<2;n++)'
+          assert s.count(token)==1
+          p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<102;n++)'))
+          CCT_SEED
+
+          curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
+          printf '%s  %s\n' f52ec50e959d72d5c680d9731420b2661cd2a8070e94c7369b6ddfcd8b7278be node-v24.9.0-linux-x64.tar.xz | sha256sum -c
+          tar -xf node-v24.9.0-linux-x64.tar.xz
+          export PATH="$dir/node-v24.9.0-linux-x64/bin:$PATH"
+          cd kit/api
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start disposable PostgreSQL on a private Unix socket only
+        run: |
+          set -Eeuo pipefail
+          dir="$RUNNER_TEMP/cct-native"
+          install -d -m 0777 "$dir/socket"
+          args=(run -d --name "$DB_CONTAINER" --network none
+            --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
+            -e POSTGRES_DB=pilot_trial_local
+            -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
+            -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
+            -c unix_socket_permissions=0777 -c track_commit_timestamp=on)
+          docker "${args[@]}" >/dev/null
+          for i in {1..60}; do
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER")" != true ]]; then
+              docker logs --tail 35 "$DB_CONTAINER" >&2
+              exit 1
+            fi
+            if docker logs "$DB_CONTAINER" 2>&1 | grep -F 'PostgreSQL init process complete; ready for start up.' >/dev/null &&
+               docker exec "$DB_CONTAINER" pg_isready -q -h /var/run/postgresql -U postgres -d pilot_trial_local; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Isolated database did not start." >&2
+          exit 1
+      - name: Verify assigned writer and terminal queue on separate logical databases
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/cct-native"
+          export CCT_SMOKE_SOCKET="$dir/socket"
+          node="$dir/node-v24.9.0-linux-x64/bin/node"
+          mkdir "$dir/kit/queue"
+          cd "$dir/kit/queue"
+          cat > 'bounded-writer.patch' <<'CCT_SECTION_0'
+          --- a/tools/oracle-collectors/install/postgres/010-writer.sql
+          +++ b/tools/oracle-collectors/install/postgres/010-writer.sql
+          @@ -251,9 +251,23 @@
+            AND jsonb_typeof(req->'evidenceRef')='string' AND length(req->>'evidenceRef') BETWEEN 1 AND 256;
+           END $$;
+           
+          +-- Candidate scope provisioned by the trusted operator on the authoritative paper ledger.
+          +-- Do not populate from collector input. Existing sessions without a bounded run retain their policy.
+          +CREATE TABLE live_buy_core.bounded_paper_run(
+          + session_id uuid PRIMARY KEY REFERENCES live_buy_core.scopes(session_id),
+          + run_id uuid NOT NULL UNIQUE,
+          + release_id uuid NOT NULL,
+          + mode text NOT NULL CHECK(mode='virtual-only'),
+          + expires_at timestamptz NOT NULL,
+          + intent_id uuid,
+          + FOREIGN KEY(session_id,intent_id) REFERENCES live_buy_core.intents(session_id,id) DEFERRABLE INITIALLY DEFERRED
+          +);
+          +REVOKE ALL ON live_buy_core.bounded_paper_run FROM PUBLIC;
+          +
+           CREATE FUNCTION live_buy_core.reserve(sid uuid,req jsonb) RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+           DECLARE h bigint;c live_buy_core.receipts;s live_buy_core.scopes;st jsonb;p jsonb;d jsonb;
+            desired jsonb;qty jsonb;steps jsonb;notional jsonb;cash jsonb;t timestamptz;day date;z jsonb:=live_buy_core.q(0,1);
+          + bounded live_buy_core.bounded_paper_run;
+           BEGIN
+            IF current_setting('transaction_isolation')<>'serializable' THEN RAISE EXCEPTION 'serializable required' USING ERRCODE='25001';END IF;
+            IF live_buy_core.shape(req,'reserve') IS DISTINCT FROM true THEN RAISE EXCEPTION 'invalid reserve request' USING ERRCODE='22023';END IF;
+          @@ -279,6 +293,16 @@
+            qty:=live_buy_core.mulq(live_buy_core.q(div((steps->>'n')::numeric,(steps->>'d')::numeric),1),req->'quantityStep');
+            IF live_buy_core.positive(qty) IS DISTINCT FROM true THEN RAISE EXCEPTION 'normalized quantity empty' USING ERRCODE='22023';END IF;
+            notional:=live_buy_core.mulq(qty,req->'priceCap');cash:=live_buy_core.addq(notional,req->'feeCashBound');
+          + SELECT * INTO bounded FROM live_buy_core.bounded_paper_run b WHERE b.session_id=sid;
+          + IF FOUND THEN
+          +  IF bounded.mode<>'virtual-only' OR bounded.release_id<>s.release_id OR bounded.expires_at<=clock_timestamp()
+          +  THEN RAISE EXCEPTION 'bounded paper scope inactive' USING ERRCODE='55000'; END IF;
+          +  IF bounded.intent_id IS NOT NULL
+          +  THEN RAISE EXCEPTION 'bounded paper purchase limit reached' USING ERRCODE='P7501'; END IF;
+          +  UPDATE live_buy_core.bounded_paper_run b SET intent_id=(req->>'intentId')::uuid
+          +   WHERE b.session_id=sid AND b.run_id=bounded.run_id AND b.intent_id IS NULL;
+          +  IF NOT FOUND THEN RAISE EXCEPTION 'bounded paper scope changed' USING ERRCODE='40001'; END IF;
+          + END IF;
+            INSERT INTO live_buy_core.intents VALUES(sid,(req->>'intentId')::uuid,(req->>'observationId')::uuid,(req->>'commandId')::uuid,h+1,
+            req->>'conditionId',req->>'tokenId',req,qty,notional,cash,t,t+(req->>'delayMs')::integer*interval '1 millisecond',day);
+            INSERT INTO live_buy_core.reservation_events VALUES(sid,(req->>'intentId')::uuid,'grant',notional,cash,z);
+          @@ -309,6 +333,11 @@
+            END IF;
+            IF h::text<>req->>'expectedVersion' THEN RAISE EXCEPTION 'financial version conflict' USING ERRCODE='40001';END IF;
+            SELECT * INTO STRICT i FROM live_buy_core.intents WHERE session_id=sid AND id=(req->>'intentId')::uuid;
+          + IF EXISTS(SELECT FROM live_buy_core.bounded_paper_run b
+          +     JOIN live_buy_core.scopes sc ON sc.session_id=b.session_id
+          +     WHERE b.session_id=sid AND (b.intent_id IS DISTINCT FROM i.id OR b.release_id<>sc.release_id
+          +       OR b.mode<>'virtual-only' OR b.expires_at<=clock_timestamp()))
+          + THEN RAISE EXCEPTION 'bounded paper settlement not authorized' USING ERRCODE='55000'; END IF;
+            IF EXISTS(SELECT FROM live_buy_core.executions WHERE session_id=sid AND intent_id=i.id) THEN RAISE EXCEPTION 'intent already settled' USING ERRCODE='23505';END IF;
+            SELECT * INTO STRICT s FROM live_buy_core.scopes WHERE session_id=sid;
+            t:=live_buy_core.decision_time();
+          CCT_SECTION_0
+          cat > 'queue-limit-candidate.sql' <<'CCT_SECTION_1'
+          -- Isolated candidate only. Provision matching grants and authoritative proof reader separately.
+          BEGIN;
+          SET LOCAL search_path=pg_catalog;
+          ALTER TABLE demo_delivery.jobs DROP CONSTRAINT jobs_finish_reason_check;
+          ALTER TABLE demo_delivery.jobs ADD CONSTRAINT jobs_finish_reason_check
+           CHECK (finish_reason IN ('acknowledged','expired','one_buy_scope_complete'));
+          CREATE TABLE pm_route.bounded_delivery_runs(
+           session_id uuid PRIMARY KEY REFERENCES pm_route.exported_c06,
+           ledger_id uuid NOT NULL REFERENCES pm_route.ledgers,
+           run_id uuid NOT NULL UNIQUE,
+           mode text NOT NULL CHECK(mode='virtual-only')
+          );
+          CREATE TABLE pm_route.rejected_bounded_buys(
+           signal_id bigint NOT NULL, session_id uuid NOT NULL, evidence jsonb NOT NULL,
+           PRIMARY KEY(signal_id,session_id), FOREIGN KEY(signal_id,session_id) REFERENCES pm_route.held_buys
+          );
+          REVOKE ALL ON pm_route.bounded_delivery_runs,pm_route.rejected_bounded_buys FROM PUBLIC;
+          
+          CREATE OR REPLACE FUNCTION pm_route.refuse_held_job_change() RETURNS trigger
+          LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          BEGIN
+           IF NOT EXISTS (SELECT FROM pm_route.held_buys h
+               WHERE (h.signal_id,h.session_id)=(OLD.signal_id,OLD.session_id)) THEN
+               IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+               RETURN NEW;
+           END IF;
+           IF TG_OP='UPDATE' AND OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL
+              AND NEW.lease_token IS NULL AND NEW.lease_until IS NULL
+              AND (NEW.signal_id,NEW.session_id)=(OLD.signal_id,OLD.session_id)
+              AND ((NEW.finish_reason='acknowledged'
+                 AND EXISTS (SELECT FROM pm_route.acknowledged_buys a WHERE (a.signal_id,a.session_id)=(OLD.signal_id,OLD.session_id))
+                 AND NOT EXISTS (SELECT FROM pm_route.rejected_bounded_buys a WHERE (a.signal_id,a.session_id)=(OLD.signal_id,OLD.session_id)))
+                 OR (NEW.finish_reason='one_buy_scope_complete'
+                 AND EXISTS (SELECT FROM pm_route.rejected_bounded_buys a WHERE (a.signal_id,a.session_id)=(OLD.signal_id,OLD.session_id))
+                 AND NOT EXISTS (SELECT FROM pm_route.acknowledged_buys a WHERE (a.signal_id,a.session_id)=(OLD.signal_id,OLD.session_id))))
+           THEN RETURN NEW; END IF;
+           RETURN NULL;
+          END
+          $fn$;
+          
+          -- Grant only to the scoped reconciler that reads the authoritative ledger. An exception is not evidence.
+          CREATE FUNCTION pm_route.reject_imported_buy_at_limit(p_ticket jsonb,p_evidence jsonb) RETURNS void
+          LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          DECLARE sid uuid:=(p_ticket->>'sessionId')::uuid; signal bigint:=(p_ticket->>'signalId')::bigint;
+            held pm_route.held_buys; job demo_delivery.jobs; scope pm_route.bounded_delivery_runs; previous jsonb;
+          BEGIN
+           IF current_setting('transaction_isolation')<>'serializable' THEN
+            RAISE EXCEPTION 'Imported rejection requires SERIALIZABLE' USING ERRCODE='25001';
+           END IF;
+           SELECT * INTO STRICT job FROM demo_delivery.jobs WHERE (signal_id,session_id)=(signal,sid) FOR UPDATE;
+           SELECT * INTO STRICT held FROM pm_route.held_buys WHERE (signal_id,session_id)=(signal,sid);
+           SELECT * INTO STRICT scope FROM pm_route.bounded_delivery_runs WHERE session_id=sid;
+           IF held.ticket IS DISTINCT FROM p_ticket OR scope.ledger_id IS DISTINCT FROM held.ledger_id
+            OR scope.mode IS DISTINCT FROM 'virtual-only'
+            OR jsonb_typeof(p_evidence) IS DISTINCT FROM 'object' OR octet_length(p_evidence::text)>4096
+            OR p_evidence->>'kind' IS DISTINCT FROM 'one_buy_scope_complete'
+            OR p_evidence->>'sessionId' IS DISTINCT FROM sid::text
+            OR p_evidence->>'ownerId' IS DISTINCT FROM held.ticket->>'ownerId'
+            OR p_evidence->>'ledgerId' IS DISTINCT FROM held.ledger_id::text
+            OR p_evidence->>'runId' IS DISTINCT FROM scope.run_id::text
+            OR p_evidence->>'settleId' IS DISTINCT FROM held.ticket->>'settleId'
+            OR p_evidence->>'executionKey' IS DISTINCT FROM held.ticket->>'executionKey'
+            OR p_evidence->>'ticketDigest' IS DISTINCT FROM encode(sha256(convert_to(held.ticket::text,'UTF8')),'hex')
+            OR (p_evidence->>'winnerCommandId')::uuid IS NULL
+            OR (p_evidence->>'winnerCommandId')::uuid=(held.ticket->>'settleId')::uuid
+            OR (p_evidence->>'winnerReceiptDigest' ~ '^[0-9a-f]{64}$') IS DISTINCT FROM true
+           THEN RAISE EXCEPTION 'Limit evidence does not bind the held delivery' USING ERRCODE='23514'; END IF;
+           IF EXISTS(SELECT FROM pm_route.acknowledged_buys WHERE (signal_id,session_id)=(signal,sid))
+           THEN RAISE EXCEPTION 'Delivery already acknowledged as purchased' USING ERRCODE='23505'; END IF;
+           SELECT evidence INTO previous FROM pm_route.rejected_bounded_buys
+            WHERE (signal_id,session_id)=(signal,sid);
+           IF FOUND THEN
+            IF previous IS DISTINCT FROM p_evidence OR job.finish_reason IS DISTINCT FROM 'one_buy_scope_complete'
+            THEN RAISE EXCEPTION 'Conflicting imported limit rejection' USING ERRCODE='23505'; END IF;
+            RETURN;
+           END IF;
+           INSERT INTO pm_route.rejected_bounded_buys VALUES(signal,sid,p_evidence);
+           UPDATE demo_delivery.jobs SET finish_reason='one_buy_scope_complete',
+            finished_at=clock_timestamp(),lease_token=NULL,lease_until=NULL
+           WHERE (signal_id,session_id,lease_token)=(signal,sid,(held.ticket->>'lease')::uuid) AND finished_at IS NULL;
+           IF NOT FOUND THEN RAISE EXCEPTION 'Held delivery changed before rejection' USING ERRCODE='55000'; END IF;
+           PERFORM pg_notify('demo_delivery_ready','');
+          END
+          $fn$;
+          REVOKE ALL ON FUNCTION pm_route.reject_imported_buy_at_limit(jsonb,jsonb) FROM PUBLIC;
+          COMMIT;
+          CCT_SECTION_1
+          cat > 'ledger-limit-proof-candidate.sql' <<'CCT_SECTION_2'
+          -- Isolated candidate only. Install after the bounded core and assigned ledger.
+          BEGIN;
+          SET LOCAL search_path=pg_catalog;
+          CREATE FUNCTION pm_route.read_imported_buy_limit(scope jsonb,execution text,expected_ticket jsonb)
+          RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+          DECLARE sid uuid:=(scope->>'sessionId')::uuid; missed pm_route.buy_quotes; evidence jsonb;
+          BEGIN
+           IF pm_route.buy_scope(scope,false) IS DISTINCT FROM true THEN
+            RAISE EXCEPTION 'Imported limit reader refused' USING ERRCODE='42501';
+           END IF;
+           SELECT * INTO missed FROM pm_route.buy_quotes q WHERE (q.session_id,q.execution_key)=(sid,execution);
+           IF NOT FOUND THEN RETURN NULL; END IF;
+           IF missed.ticket IS DISTINCT FROM expected_ticket THEN
+            RAISE EXCEPTION 'Imported quote differs from held ticket' USING ERRCODE='23514';
+           END IF;
+           IF EXISTS (SELECT FROM live_buy_core.receipts r WHERE (r.session_id,r.command_id)=(sid,missed.settle_id))
+           THEN RETURN NULL; END IF;
+           SELECT jsonb_build_object('kind','one_buy_scope_complete',
+             'sessionId',sid,'ownerId',scope->>'ownerId','ledgerId',scope->>'ledgerId','runId',b.run_id,
+             'settleId',missed.settle_id,'executionKey',missed.execution_key,
+             'ticketDigest',encode(sha256(convert_to(missed.ticket::text,'UTF8')),'hex'),
+             'winnerCommandId',r.command_id,'winnerReceiptDigest',encode(sha256(convert_to(r.result::text,'UTF8')),'hex'))
+           INTO evidence
+           FROM live_buy_core.bounded_paper_run b
+           JOIN live_buy_core.scopes s USING(session_id)
+           JOIN live_buy_core.executions e ON (e.session_id,e.intent_id)=(b.session_id,b.intent_id)
+           JOIN live_buy_core.receipts r ON (r.session_id,r.command_id,r.intent_id)=(e.session_id,e.command_id,e.intent_id)
+           JOIN pm_route.buy_outcomes o ON (o.session_id,o.settle_id)=(r.session_id,r.command_id)
+           WHERE b.session_id=sid AND b.mode='virtual-only' AND b.release_id=s.release_id
+             AND s.owner_id=(scope->>'ownerId')::uuid AND r.kind='settle'
+             AND o.execution_key<>missed.execution_key AND r.command_id<>missed.settle_id;
+           RETURN evidence;
+          END
+          $fn$;
+          REVOKE ALL ON FUNCTION pm_route.read_imported_buy_limit(jsonb,text,jsonb) FROM PUBLIC;
+          CREATE FUNCTION pm_route.assert_imported_bounded_policy(scope jsonb,p_run uuid) RETURNS boolean
+          LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+           SELECT pm_route.buy_scope(scope,false) IS TRUE AND EXISTS(
+            SELECT FROM live_buy_core.bounded_paper_run b JOIN live_buy_core.scopes s USING(session_id)
+            WHERE b.session_id=(scope->>'sessionId')::uuid AND s.owner_id=(scope->>'ownerId')::uuid
+             AND b.run_id=p_run AND b.mode='virtual-only' AND b.release_id=s.release_id AND b.expires_at>statement_timestamp())
+          $fn$;
+          REVOKE ALL ON FUNCTION pm_route.assert_imported_bounded_policy(jsonb,uuid) FROM PUBLIC;
+          COMMIT;
+          CCT_SECTION_2
+          cat > 'dispatch-imported-buy.mjs' <<'CCT_SECTION_3'
+          import { inLedgerTransaction, withLedger } from './with-ledger.mjs';
+          
+          export async function stageVerifiedImportedBuy(issuerRoute, ticket) {
+            if (issuerRoute.ledgerId !== ticket.ledgerId) throw new Error('Assigned quote ledger differs');
+            await withLedger(issuerRoute, ticket.sessionId, ticket.ownerId, true,
+              client => client.query('SELECT pm_route.stage_imported_buy($1::jsonb)', [ticket]));
+          }
+          
+          export async function dispatchHeldImportedBuy(writerRoute, held, bookGuard, acknowledge, bounded) {
+            const {ledgerId,sessionId,ownerId,executionKey,settleId}=held;
+            if (writerRoute.ledgerId!==ledgerId || typeof bookGuard?.hold!=='function' ||
+                typeof bookGuard.check!=='function' || typeof acknowledge!=='function') {
+              throw new Error('Verified held delivery required');
+            }
+            const scope={ledgerId,sessionId,ownerId};
+            const verified=receipt => receipt?.sessionId===sessionId && receipt.commandId===settleId &&
+              receipt.kind==='settle' && typeof receipt.executionId==='string';
+          
+            const lookup=()=>withLedger(writerRoute,sessionId,ownerId,false,async client=>{
+              const {rows}=await client.query('SELECT pm_route.imported_buy_receipt($1::jsonb,$2,$3::jsonb) AS receipt',[scope,executionKey,held]);
+              if (rows.length!==1 || (rows[0].receipt!==null && !verified(rows[0].receipt)))
+                throw new Error('Assigned ledger returned a conflicting purchase receipt');
+              return rows[0].receipt;
+            });
+          
+            if (bounded !== undefined && (typeof bounded?.reject!=='function' || typeof bounded.runId!=='string')) {
+              throw new Error('Bounded routing requires a trusted run and refusal reconciler');
+            }
+            const lookupLimit=()=>withLedger(writerRoute,sessionId,ownerId,false,async client=>{
+              const {rows}=await client.query('SELECT pm_route.read_imported_buy_limit($1::jsonb,$2,$3::jsonb) AS evidence',[scope,executionKey,held]);
+              if (rows.length!==1) throw new Error('Invalid bounded ledger read');
+              const proof=rows[0].evidence;
+              if (proof !== null && (proof.kind!=='one_buy_scope_complete' || proof.sessionId!==sessionId ||
+                  proof.ownerId!==ownerId || proof.ledgerId!==ledgerId || proof.runId!==bounded.runId ||
+                  proof.executionKey!==executionKey || proof.settleId!==settleId ||
+                  typeof proof.winnerCommandId!=='string' || proof.winnerCommandId===settleId ||
+                  !/^[0-9a-f]{64}$/.test(proof.ticketDigest) || !/^[0-9a-f]{64}$/.test(proof.winnerReceiptDigest))) {
+                throw new Error('Assigned ledger returned conflicting bounded evidence');
+              }
+              return proof;
+            });
+            const reject=async proof=>{
+              await bounded.reject(held,proof);
+              return {status:'skipped',reason:'one_buy_scope_complete',sessionId,executionKey};
+            };
+            let receipt=await lookup();
+            if (!receipt) {
+              if (bounded) {
+                const proof=await lookupLimit();
+                if (proof) return reject(proof);
+              }
+              // hold() must keep the original book broker fence across the database COMMIT.
+              // If COMMIT loses its response, the held job is retried by exact identity.
+              try { await bookGuard.hold(()=>withLedger(writerRoute,sessionId,ownerId,true,async client=>{
+                if (bounded) {
+                  const {rows}=await client.query('SELECT pm_route.assert_imported_bounded_policy($1::jsonb,$2::uuid) AS permitted',
+                    [scope,bounded.runId]);
+                  if (rows.length!==1 || rows[0].permitted!==true) throw new Error('Assigned ledger has no matching bounded policy');
+                }
+                const {rows}=await client.query('SELECT pm_route.apply_imported_buy($1::jsonb,$2,$3::jsonb) AS receipt',
+                  [scope,executionKey,held]);
+                if (rows.length!==1 || !verified(rows[0].receipt)) throw new Error('Invalid purchase receipt before commit');
+                await bookGuard.check();
+                const lastPossibleCommit=Math.min(held.expiresAtMs,held.signalAtMs+30000,held.sourceAtMs+2000,held.receivedAtMs+2000);
+                if (!Number.isSafeInteger(lastPossibleCommit) || Date.now()+25>=lastPossibleCommit)
+                  throw new Error('Book expired before commit');
+              })); } catch(error) {
+                if (!bounded || error?.code!=='P7501') throw error;
+                const proof=await lookupLimit();
+                if (!proof) throw error;
+                return reject(proof);
+              }
+              receipt=await lookup();
+              if (!receipt) throw new Error('Committed purchase not yet reconciled');
+            }
+            await acknowledge(held,receipt);
+            return receipt;
+          }
+          
+          /** The issuer calls this after accepting the canonical quote and keeping the book fence. */
+          export async function holdVerifiedImportedBuy(coordinator, ticket) {
+            return inLedgerTransaction(coordinator,true,async client=>{
+              const {rows}=await client.query('SELECT pm_route.hold_imported_buy($1::jsonb) AS ticket',[ticket]);
+              if (rows.length!==1 || rows[0].ticket?.executionKey!==ticket.executionKey ||
+                  rows[0].ticket?.sessionId!==ticket.sessionId || rows[0].ticket?.ledgerId!==ticket.ledgerId ||
+                  rows[0].ticket?.lease!==ticket.lease) {
+                throw new Error('Coordinator returned a different held quote');
+              }
+              return rows[0].ticket;
+            });
+          }
+          
+          export function acknowledgeImportedBuy(coordinator, held, receipt) {
+            return inLedgerTransaction(coordinator,true,
+              client=>client.query('SELECT pm_route.ack_imported_buy($1::jsonb,$2::jsonb)',[held,receipt]));
+          }
+          
+          // Read only after both hold transactions have committed in the coordinator.
+          export function readHeldImportedBuyPair(coordinator, signalId, first, second) {
+            return inLedgerTransaction(coordinator,false,async client=>{
+              const {rows}=await client.query('SELECT pm_route.read_held_buy_pair($1::bigint,$2::uuid,$3::uuid) AS pair',
+                [signalId,first,second]);
+              const pair=rows[0]?.pair;
+              if (rows.length!==1 || !Array.isArray(pair) || pair.length!==2 ||
+                  !pair.some(ticket=>ticket.sessionId===first) || !pair.some(ticket=>ticket.sessionId===second) ||
+                  pair[0].bookRef!==pair[1].bookRef || pair[0].bookDigest!==pair[1].bookDigest ||
+                  pair[0].sourceAtMs!==pair[1].sourceAtMs || pair[0].receivedAtMs!==pair[1].receivedAtMs) {
+                throw new Error('Both sessions must hold the same verified book');
+              }
+              return pair;
+            });
+          }
+          
+          export function rejectImportedBuyAtLimit(coordinator, held, evidence) {
+            return inLedgerTransaction(coordinator,true,
+              client=>client.query('SELECT pm_route.reject_imported_buy_at_limit($1::jsonb,$2::jsonb)',[held,evidence]));
+          }
+          CCT_SECTION_3
+          cat > 'with-ledger.mjs' <<'CCT_SECTION_4'
+          /** Resolve only identities received from trusted Auth, broker or archive state. */
+          export async function resolveLedger(registry, ledgerPools, sessionId, ownerId) {
+            const { rows } = await registry.query(
+              'SELECT pm_route.lookup($1::uuid, $2::uuid) AS ledger_id',
+              [sessionId, ownerId],
+            );
+            const ledgerId = rows[0]?.ledger_id;
+            if (rows.length !== 1 || typeof ledgerId !== 'string' || !ledgerPools.has(ledgerId)) {
+              throw new Error('Assigned Polymarket ledger is unavailable');
+            }
+            return { ledgerId, pool: ledgerPools.get(ledgerId) };
+          }
+          
+          /** Run the identity check on the same connection and in the same transaction as work. */
+          export async function assertLedger(client, route, sessionId, ownerId) {
+            const { rows } = await client.query(
+              'SELECT pm_route.matches($1::uuid, $2::uuid, $3::uuid) AS matched',
+              [route.ledgerId, sessionId, ownerId],
+            );
+            if (rows.length !== 1 || rows[0].matched !== true) {
+              throw new Error('Assigned Polymarket ledger identity mismatch');
+            }
+          }
+          
+          export function withLedger(route, sessionId, ownerId, write, work) {
+            return inLedgerTransaction(route.pool, write, async client => {
+              await assertLedger(client, route, sessionId, ownerId);
+              return work(client);
+            });
+          }
+          
+          export async function inLedgerTransaction(pool, write, work) {
+            const client = await pool.connect();
+            let completed = false;
+            try {
+              await client.query(write ? 'BEGIN ISOLATION LEVEL SERIALIZABLE' : 'BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
+              const result = await work(client);
+              await client.query('COMMIT');
+              completed = true;
+              return result;
+            } finally {
+              client.release(!completed);
+            }
+          }
+          CCT_SECTION_4
+          cat > 'two-db-queue.mjs' <<'CCT_SECTION_5'
+          import assert from 'node:assert/strict';
+          import {randomUUID} from 'node:crypto';
+          import {readFile} from 'node:fs/promises';
+          import pg from '../api/node_modules/pg/lib/index.js';
+          import {inLedgerTransaction,withLedger} from './with-ledger.mjs';
+          import {acknowledgeImportedBuy, dispatchHeldImportedBuy, holdVerifiedImportedBuy, rejectImportedBuyAtLimit,
+            stageVerifiedImportedBuy} from './dispatch-imported-buy.mjs';
+          const host=process.env.CCT_SMOKE_SOCKET;
+          assert.equal(host,process.env.RUNNER_TEMP+'/cct-native/socket');
+          const pools=[];
+          const pool=(database,user='postgres')=>{const p=new pg.Pool({host,database,user,max:3,connectionTimeoutMillis:1500});pools.push(p);return p;};
+          const admin=pool('pilot_trial_local');
+          const q=(n,d=1)=>({n:String(n),d:String(d)});
+          const sid=randomUUID(), ownerId=randomUUID(), ledgerId=randomUUID(), runId=randomUUID(), release=randomUUID(), settings=randomUUID();
+          const setup=async(p,f)=>p.query(await readFile(f,'utf8'));
+          const row=async(p,sql,a)=>(await p.query(sql,a)).rows[0];
+          const guard={hold:work=>work(),check:async()=>{}};
+          try{
+           const iso=await row(admin,`SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')=''
+             AND current_setting('server_version_num')='170012' AS isolated`);
+           assert.equal(iso.isolated,true);
+           await admin.query('CREATE ROLE polygon_owner; CREATE ROLE fixture_dispatch_issuer LOGIN; CREATE ROLE fixture_dispatch_writer LOGIN; CREATE ROLE fixture_dispatch_reconciler LOGIN;');
+           await admin.query('CREATE DATABASE bounded_coord');
+           await admin.query('CREATE DATABASE bounded_ledger');
+           const C=pool('bounded_coord'), L=pool('bounded_ledger');
+           const writer={ledgerId,pool:pool('bounded_ledger','fixture_dispatch_writer')};
+           const issuer={ledgerId,pool:pool('bounded_ledger','fixture_dispatch_issuer')};
+           const reconciler=pool('bounded_coord','fixture_dispatch_reconciler');
+           await setup(C,'stock-queue.sql');
+           await C.query(`CREATE SCHEMA pm_route; CREATE TABLE pm_route.exported_c06(session_id uuid PRIMARY KEY,opening_record jsonb);
+            CREATE TABLE pm_route.ledgers(ledger_id uuid PRIMARY KEY); CREATE TABLE pm_route.sessions(session_id uuid PRIMARY KEY,owner_id uuid,ledger_id uuid);`);
+           await setup(C,'stock-held.sql');
+           await setup(C,'queue-limit-candidate.sql');
+           await C.query(`GRANT USAGE ON SCHEMA pm_route TO fixture_dispatch_reconciler;
+           GRANT EXECUTE ON FUNCTION pm_route.reject_imported_buy_at_limit(jsonb,jsonb),pm_route.ack_imported_buy(jsonb,jsonb)
+           TO fixture_dispatch_reconciler;`);
+           await C.query("INSERT INTO demo_delivery.traders VALUES('polymarket','fixture-trader')");
+           await C.query("INSERT INTO demo_delivery.subscriptions VALUES($1,'polymarket','fixture-trader',clock_timestamp()-interval '1 minute')",[sid]);
+           await C.query("INSERT INTO pm_route.exported_c06 VALUES($1,'{\"wallet\":\"fixture-trader\"}')",[sid]);
+           await C.query("INSERT INTO pm_route.ledgers VALUES($1)",[ledgerId]);
+           await C.query("INSERT INTO pm_route.sessions VALUES($1,$2,$3)",[sid,ownerId,ledgerId]);
+           await C.query("INSERT INTO pm_route.bounded_delivery_runs VALUES($1,$2,$3,'virtual-only')",[sid,ledgerId,runId]);
+           await setup(L,'bounded-core-ci.sql');
+           await L.query(`CREATE SCHEMA pm_route;
+            CREATE TABLE pm_route.c06_finance(session_id uuid PRIMARY KEY, owner_id uuid, ledger_id uuid, seed jsonb);
+            CREATE FUNCTION pm_route.matches(ledger uuid,sid uuid,owner uuid) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
+             SET search_path=pg_catalog AS $$ SELECT EXISTS(SELECT FROM pm_route.c06_finance f WHERE (f.ledger_id,f.session_id,f.owner_id)=(ledger,sid,owner)) $$;
+            CREATE FUNCTION pm_route.immutable_c06_finance() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog
+             AS $$ BEGIN RAISE EXCEPTION 'fixture rows are immutable'; END $$;`);
+           await L.query('INSERT INTO pm_route.c06_finance VALUES($1,$2,$3,$4)',[sid,ownerId,ledgerId,
+             {settingsId:settings,fixedAmount:q(2),expiresAt:new Date(Date.now()+300000).toISOString()}]);
+           await setup(L,'stock-writer-route.sql');
+           await setup(L,'ledger-limit-proof-candidate.sql');
+           await inLedgerTransaction(L,true,async c=>{
+             await c.query("SELECT live_buy_core.bootstrap($1,$2,$3,$4,$5,$5,$5,'Etc/UTC')",[sid,ownerId,release,randomUUID(),q(100)]);
+             await c.query(`INSERT INTO live_buy_core.bounded_paper_run(session_id,run_id,release_id,mode,expires_at)
+               VALUES($1,$2,$3,'virtual-only',clock_timestamp()+interval '5 minutes')`,[sid,runId,release]);
+             await c.query("INSERT INTO pm_route.buy_actors VALUES($1,'fixture_dispatch_issuer'::regrole::oid,'fixture_dispatch_writer'::regrole::oid)",[sid]);
+           });
+           await L.query(`GRANT USAGE ON SCHEMA pm_route TO fixture_dispatch_issuer,fixture_dispatch_writer;
+            GRANT EXECUTE ON FUNCTION pm_route.matches(uuid,uuid,uuid) TO fixture_dispatch_issuer,fixture_dispatch_writer;
+            GRANT EXECUTE ON FUNCTION pm_route.stage_imported_buy(jsonb) TO fixture_dispatch_issuer;
+            GRANT EXECUTE ON FUNCTION pm_route.apply_imported_buy(jsonb,text,jsonb), pm_route.imported_buy_receipt(jsonb,text,jsonb),
+             pm_route.assert_imported_bounded_policy(jsonb,uuid),pm_route.read_imported_buy_limit(jsonb,text,jsonb) TO fixture_dispatch_writer;`);
+          
+           async function event(i){
+             const sourceKey='137:0x'+String(i).repeat(64)+':1';
+             const {id}=await row(C,`INSERT INTO demo_delivery.signals (venue,trader_key,execution_key,occurred_at,first_received_at,expires_at,payload)
+               VALUES('polymarket','fixture-trader',$1,clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '30 seconds','{"kind":"polygon-finalized-buy"}') RETURNING id`,[sourceKey]);
+             const lease=randomUUID();
+             await C.query("INSERT INTO demo_delivery.jobs (signal_id,session_id,lease_token,lease_until) VALUES($1,$2,$3,clock_timestamp()+interval '20 seconds')",[id,sid,lease]);
+             const now=Date.now()-3;
+             const ticket={ledgerId,sessionId:sid,ownerId,executionKey:String(i).repeat(64),signalId:String(id),bookRef:'fixture',lease,
+               signalAtMs:now,sourceAtMs:now,receivedAtMs:now,expiresAtMs:now+1950,settleId:randomUUID(),confirmationId:randomUUID(),
+               sourceKey,generation:0,marketTitle:'Synthetic market',outcome:'YES',bookDigest:'d'.repeat(64),
+               reserve:{commandId:randomUUID(),intentId:randomUUID(),observationId:randomUUID(),expectedVersion:i===1?'1':'3',
+                 conditionId:'fixture-'+i,tokenId:'123',sizingRevisionId:settings,admissionRevisionId:settings,evidenceRef:sourceKey,
+                 desiredNotional:q(1),fullQuantity:q(2),quantityStep:q(1),priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'},
+               fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(2),quantityFee:q(0),cashFee:q(0)}]};
+             await holdVerifiedImportedBuy(C,ticket);
+             await stageVerifiedImportedBuy(issuer,ticket);
+             return ticket;
+           }
+           const opts={runId,reject:(ticket,evidence)=>rejectImportedBuyAtLimit(reconciler,ticket,evidence)};
+           const dispatch=(ticket,override=opts)=>dispatchHeldImportedBuy(writer,ticket,guard,
+             (t,receipt)=>acknowledgeImportedBuy(reconciler,t,receipt),override);
+           const first=await event(1);
+           await assert.rejects(dispatch(first,{...opts,runId:randomUUID()}),/no matching bounded policy/);
+           const won=await dispatch(first);
+           assert.equal(won.commandId,first.settleId);
+           const second=await event(2);
+           const scope={ledgerId,sessionId:sid,ownerId};
+           await assert.rejects(withLedger(writer,sid,ownerId,true,c=>c.query(
+             'SELECT pm_route.apply_imported_buy($1,$2,$3)',[scope,second.executionKey,second])),{code:'P7501'});
+           const declined=await dispatch(second);
+           assert.deepEqual(declined,{status:'skipped',reason:'one_buy_scope_complete',sessionId:sid,executionKey:second.executionKey});
+           assert.deepEqual(await dispatch(second),declined);
+           assert.deepEqual(await dispatch(first),won);
+           const check=(await C.query(`SELECT j.signal_id,j.finish_reason,j.lease_token IS NULL AS unleased,
+            a.receipt IS NOT NULL AS bought,r.evidence IS NOT NULL AS declined
+            FROM demo_delivery.jobs j LEFT JOIN pm_route.acknowledged_buys a USING(signal_id,session_id)
+            LEFT JOIN pm_route.rejected_bounded_buys r USING(signal_id,session_id) ORDER BY signal_id`)).rows;
+           assert.deepEqual(check.map(({finish_reason,unleased,bought,declined})=>[finish_reason,unleased,bought,declined]),[
+             ['acknowledged',true,true,false],['one_buy_scope_complete',true,false,true]]);
+           const ledger=await row(L,`SELECT live_buy_core.valid($1) as valid,
+            (SELECT count(*)::int FROM live_buy_core.journal_entries WHERE account='paper_cash') AS debits,
+            (SELECT count(*)::int FROM pm_route.buy_outcomes) AS outcomes,
+            (SELECT count(*)::int FROM live_buy_core.receipts WHERE command_id=$2) AS losing_receipts`,[sid,second.settleId]);
+           assert.deepEqual(ledger,{valid:true,debits:1,outcomes:1,losing_receipts:0});
+           console.log('C06_BOUNDED_ASSIGNED_QUEUE_TWO_DB_PASS '+JSON.stringify({scope:'two logical databases in disposable native PG; synthetic registry/identity setup; stock issuer, held job, and purchase writer with candidate changes',ledger,replayStable:true,skipWithoutFinancialAck:true,leasesCleared:true}));
+          }finally{await Promise.all(pools.map(p=>p.end()));}
+          CCT_SECTION_5
+          writer=tools/oracle-collectors/install/postgres/010-writer.sql
+          mkdir -p "src/$(dirname "$writer")"
+          git -C "$dir/repo" show "$CANDIDATE_COMMIT:$writer" > "src/$writer"
+          test "$(git hash-object "src/$writer")" = "b898bcd883f397149679dfcafb2065db5bb53213"
+          (cd src && patch --batch --forward -p1 < ../bounded-writer.patch)
+          export CCT_CORE_SOURCE="src/$writer"
+          python3 - <<'CCT_EXTRACT'
+          import os
+          from pathlib import Path
+          s=Path(os.environ['CCT_CORE_SOURCE']).read_text()
+          a='CREATE SCHEMA live_buy_core AUTHORIZATION polygon_owner;'
+          b='-- Run as polygon_owner, only after the pinned live/resume baseline and core sources.'
+          assert s.count(a)==s.count(b)==1
+          Path('bounded-core-ci.sql').write_text('BEGIN;\n'+s[s.index(a):s.index(b)]+'\nCOMMIT;\n')
+          CCT_EXTRACT
+          root=tools/demo-signal-delivery
+          git -C "$dir/repo" show "$CANDIDATE_COMMIT:$root/schema.sql" > stock-queue.sql
+          git -C "$dir/repo" show "$CANDIDATE_COMMIT:$root/release-sprint-polymarket/routing/held-imported-buy.sql" > stock-held.sql
+          git -C "$dir/repo" show "$CANDIDATE_COMMIT:$root/release-sprint-polymarket/routing/write-imported-buy.sql" > stock-writer-route.sql
+          "$node" ./two-db-queue.mjs
+      - name: Remove disposable database and volumes
+        if: always()
+        run: docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
