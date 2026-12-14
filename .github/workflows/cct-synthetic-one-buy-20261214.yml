@@ -1,0 +1,127 @@
+name: One-buy fixture (isolated)
+on:
+  push:
+    branches:
+      - cct-synthetic-one-buy-20261214
+    paths:
+      - '.github/workflows/cct-synthetic-one-buy-20261214.yml'
+permissions: {}
+jobs:
+  one-buy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PG_CONTAINER: cct-one-buy-fixture
+      PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
+    steps:
+      - name: Materialize standalone synthetic fixtures
+        run: |
+          cat > fixture.sql <<'END_SQL'
+          -- Proof of a pattern in a disposable database only; not a migration or product writer.
+          CREATE SCHEMA paper_one_buy_fixture;
+          CREATE TABLE paper_one_buy_fixture.run (
+           id text PRIMARY KEY, balance_cents integer NOT NULL CHECK (balance_cents >= 0),
+           max_buys smallint NOT NULL CHECK (max_buys = 1)
+          );
+          CREATE TABLE paper_one_buy_fixture.slot (
+           run_id text PRIMARY KEY REFERENCES paper_one_buy_fixture.run,
+           signal text NOT NULL, cents integer NOT NULL CHECK (cents > 0),
+           UNIQUE (run_id,signal)
+          );
+          CREATE TABLE paper_one_buy_fixture.debit (
+           run_id text NOT NULL, signal text NOT NULL,
+           PRIMARY KEY (run_id,signal), FOREIGN KEY (run_id,signal)
+           REFERENCES paper_one_buy_fixture.slot(run_id,signal)
+          );
+          CREATE FUNCTION paper_one_buy_fixture.commit_buy(p_run text,p_signal text,p_cents integer,p_abort boolean DEFAULT false)
+          RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $fn$
+          DECLARE old_slot record;
+          BEGIN
+           IF p_signal IS NULL OR p_signal='' OR p_cents IS NULL OR p_cents<=0 THEN
+             RAISE EXCEPTION 'Invalid fixture intent' USING ERRCODE='22023';
+           END IF;
+           IF NOT EXISTS (SELECT FROM paper_one_buy_fixture.run WHERE id=p_run AND max_buys=1) THEN
+             RAISE EXCEPTION 'Fixture scope not armed' USING ERRCODE='55000';
+           END IF;
+           INSERT INTO paper_one_buy_fixture.slot VALUES(p_run,p_signal,p_cents)
+           ON CONFLICT (run_id) DO NOTHING;
+           IF NOT FOUND THEN
+             SELECT * INTO STRICT old_slot FROM paper_one_buy_fixture.slot WHERE run_id=p_run;
+             IF old_slot.signal<>p_signal THEN RETURN 'limit_reached'; END IF;
+             IF old_slot.cents<>p_cents THEN RAISE EXCEPTION 'Fixture replay mismatch' USING ERRCODE='23514'; END IF;
+             RETURN 'same_receipt';
+           END IF;
+           UPDATE paper_one_buy_fixture.run SET balance_cents=balance_cents-p_cents
+           WHERE id=p_run AND balance_cents>=p_cents;
+           IF NOT FOUND THEN RAISE EXCEPTION 'Fixture balance too low' USING ERRCODE='23514'; END IF;
+           INSERT INTO paper_one_buy_fixture.debit VALUES(p_run,p_signal);
+           IF p_abort THEN RAISE EXCEPTION 'Fixture rollback' USING ERRCODE='P0001'; END IF;
+           RETURN 'committed';
+          END
+          $fn$;
+          END_SQL
+          cat > fixture.py <<'END_PY'
+          import os, subprocess as sp, time
+          from pathlib import Path
+          name=os.environ['PG_CONTAINER']
+          base=['docker','exec','-i','-u','postgres',name,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-h','/var/run/postgresql','-U','postgres','postgres']
+          def cmd(args,**kw):
+              return sp.run(args,check=True,text=True,capture_output=True,timeout=25,**kw).stdout.strip()
+          def sql(s):
+              return cmd(base+['-c',s])
+          def ready():
+              for _ in range(60):
+                  try:
+                      if sql('select 1')=='1': return
+                  except sp.CalledProcessError:
+                      pass
+                  time.sleep(.25)
+              raise RuntimeError('Disposable DB did not start')
+          ready()
+          cmd(base,input=Path('fixture.sql').read_text())
+          sql("INSERT INTO paper_one_buy_fixture.run VALUES ('r',200,1),('control',200,1)")
+          assert sql("SELECT paper_one_buy_fixture.commit_buy('control','B',100)")=='committed'
+          a=sp.Popen(base,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,text=True,bufsize=1)
+          b=None
+          try:
+              a.stdin.write("BEGIN; SELECT pg_backend_pid(); SELECT paper_one_buy_fixture.commit_buy('r','A',70);\n")
+              a.stdin.flush()
+              pid=int(a.stdout.readline().strip())
+              assert a.stdout.readline().strip()=='committed'
+              b=sp.Popen(base+['-c',"SET application_name='fixture_contender'; SET statement_timeout='10s'; SELECT paper_one_buy_fixture.commit_buy('r','B',100)"],stdout=sp.PIPE,stderr=sp.PIPE,text=True)
+              for _ in range(60):
+                  if sql(f"SELECT count(*) FROM pg_stat_activity WHERE application_name='fixture_contender' AND {pid}=ANY(pg_blocking_pids(pid))")=='1': break
+                  assert b.poll() is None,'contender completed without observed overlap'
+                  time.sleep(.05)
+              else:
+                  raise RuntimeError('no overlapping DB backends')
+              a.stdin.write("COMMIT;\n")
+              a.stdin.flush()
+              a.communicate(timeout=10)
+              bout,berr=b.communicate(timeout=12)
+              assert a.returncode==0
+              assert (b.returncode,bout.strip())==(0,'limit_reached'),berr
+          finally:
+              for proc in (a,b):
+                  if proc is not None and proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+          summary="SELECT balance_cents||':'||(SELECT count(*) FROM paper_one_buy_fixture.debit WHERE run_id='r') FROM paper_one_buy_fixture.run WHERE id='r'"
+          assert sql(summary)=='130:1'
+          start=sql('select pg_postmaster_start_time()')
+          cmd(['docker','restart','--time','8',name])
+          ready()
+          assert sql('select pg_postmaster_start_time()') != start
+          assert sql("SELECT paper_one_buy_fixture.commit_buy('r','A',70)")=='same_receipt'
+          assert sql("SELECT paper_one_buy_fixture.commit_buy('r','B',100)")=='limit_reached'
+          assert sql(summary)=='130:1'
+          print('fixture_one_buy_concurrent_pass: independent backends overlapped, one debit, no replay debit after restart; not C06')
+          END_PY
+      - name: Verify overlapping writers on a network-disabled PostgreSQL
+        run: |
+          docker pull "$PG_IMAGE"
+          docker run -d --name "$PG_CONTAINER" --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE" -c listen_addresses=
+          timeout 95s python3 -I fixture.py
+      - name: Remove disposable database and volumes
+        if: always()
+        run: docker rm -fv "$PG_CONTAINER" || true
