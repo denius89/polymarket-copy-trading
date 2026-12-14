@@ -1,0 +1,588 @@
+name: Bounded C06 lost commit reply (isolated)
+
+on:
+  push:
+    branches:
+      - cct-synthetic-c06-lost-ack-20261214
+    paths:
+      - '.github/workflows/cct-synthetic-c06-lost-ack-20261214.yml'
+
+permissions: {}
+concurrency:
+  group: cct-synthetic-c06-lost-ack-20261214
+  cancel-in-progress: false
+
+jobs:
+  isolated-db:
+    if: github.repository == 'denius89/polymarket-copy-trading' && github.event_name == 'push' && github.ref == 'refs/heads/cct-synthetic-c06-lost-ack-20261214'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_COMMIT: 62f33b7abdd31d9f004fe825275c0d5d79445c0e
+      PG_IMAGE: docker.io/library/postgres@sha256:c7a16500f728a9c09731e772f228ee7a29615585e8019772f05b620522f62d03
+      DB_CONTAINER: cct-synthetic-native-pg
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Materialize reviewed public source and dependencies
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/cct-native"
+          mkdir "$dir"
+          cd "$dir"
+          git init -q repo
+          git -C repo fetch -q --no-tags --depth=1 https://github.com/denius89/polymarket-copy-trading.git "$CANDIDATE_COMMIT"
+          test "$(git -C repo rev-parse FETCH_HEAD)" = "$CANDIDATE_COMMIT"
+          prefix=tools/staff-q06-local/kit
+          mkdir kit kit/api
+          git -C repo archive "$CANDIDATE_COMMIT" -- apps packages package.json package-lock.json | tar -xf - -C kit/api
+          git -C repo archive "$CANDIDATE_COMMIT" -- "$prefix/polygon-live-buy-compose-20261113" "$prefix/polygon-live-db-20261113" "$prefix/polygon-live-resume-db-20261113" "$prefix/staff-db" | tar -xf - -C kit --strip-components=3
+          git -C repo archive "$CANDIDATE_COMMIT" -- scripts/v00-upstream-db scripts/v00-session-db scripts/polygon-paper-db scripts/v00-email-db scripts/polygon-http-db | tar -xf - -C kit
+          mv kit/scripts kit/base-sql
+          mkdir kit/finance kit/collector
+          c=tools/oracle-collectors/sources/breakthebank
+          git -C repo archive "$CANDIDATE_COMMIT" -- "$c/personal_range.py" "$c/personal_source.py" "$c/resolver.py" "$c/source.py" "$c/maker_provenance.py" "$c/maker_core.py" "$c/rtds_provenance.py" "$c/numeric_match.py" | tar -xf - -C kit/collector --strip-components=4
+          cp -a kit/polygon-live-buy-compose-20261113/core kit/finance/
+
+          mkdir kit/delivery
+          git -C repo show "$CANDIDATE_COMMIT:tools/demo-signal-delivery/schema.sql" > kit/delivery/schema.sql
+          git -C repo show "$CANDIDATE_COMMIT:tools/demo-signal-delivery/start-outbox.sql" > kit/delivery/start-outbox.sql
+          git -C repo show "$CANDIDATE_COMMIT:tools/oracle-collectors/recovery/closed-demo-start-observer.sql" > kit/delivery/closed-demo-start-observer.sql
+          python3 - <<'CCT_SEED'
+          from pathlib import Path
+          p=Path('kit/polygon-live-buy-compose-20261113/fixture/baseline.mjs')
+          s=p.read_text()
+          token='for(let n=0;n<2;n++)'
+          assert s.count(token)==1
+          p.with_name('baseline-seat-count.mjs').write_text(s.replace(token,'for(let n=0;n<102;n++)'))
+          CCT_SEED
+
+          curl --fail --silent --show-error --proto '=https' --retry 2 -o node-v24.9.0-linux-x64.tar.xz https://nodejs.org/dist/v24.9.0/node-v24.9.0-linux-x64.tar.xz
+          printf '%s  %s\n' f52ec50e959d72d5c680d9731420b2661cd2a8070e94c7369b6ddfcd8b7278be node-v24.9.0-linux-x64.tar.xz | sha256sum -c
+          tar -xf node-v24.9.0-linux-x64.tar.xz
+          export PATH="$dir/node-v24.9.0-linux-x64/bin:$PATH"
+          cd kit/api
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start disposable PostgreSQL on a private Unix socket only
+        run: |
+          set -Eeuo pipefail
+          dir="$RUNNER_TEMP/cct-native"
+          install -d -m 0777 "$dir/socket"
+          args=(run -d --name "$DB_CONTAINER" --network none
+            --mount "type=bind,source=$dir/socket,target=/var/run/postgresql"
+            -e POSTGRES_DB=pilot_trial_local
+            -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE"
+            -c "listen_addresses=" -c unix_socket_directories=/var/run/postgresql
+            -c unix_socket_permissions=0777 -c track_commit_timestamp=on)
+          docker "${args[@]}" >/dev/null
+          for i in {1..60}; do
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER")" != true ]]; then
+              docker logs --tail 35 "$DB_CONTAINER" >&2
+              exit 1
+            fi
+            if docker logs "$DB_CONTAINER" 2>&1 | grep -F 'PostgreSQL init process complete; ready for start up.' >/dev/null &&
+               docker exec "$DB_CONTAINER" pg_isready -q -h /var/run/postgresql -U postgres -d pilot_trial_local; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Isolated database did not start." >&2
+          exit 1
+      - name: Verify authenticated start and routing for two traders and one Limitless seat
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/cct-native"
+          export CCT_SMOKE_SOCKET="$dir/socket"
+          node="$dir/node-v24.9.0-linux-x64/bin/node"
+          cd "$dir/kit/polygon-live-buy-compose-20261113"
+          cat > cct-two-source-start.mjs <<'CCT_TEST'
+          import assert from 'node:assert/strict';
+          import {randomBytes,randomUUID} from 'node:crypto';
+          import {Readable} from 'node:stream';
+          import {readFile} from 'node:fs/promises';
+          import {performance} from 'node:perf_hooks';
+          import pg from '../api/node_modules/pg/lib/index.js';
+          import {PaperService} from '../api/apps/api/src/paper/service.ts';
+          import {paperHandler} from '../api/apps/api/src/http/handler.ts';
+          import {baseline,loadSource} from './fixture/baseline-seat-count.mjs';
+
+          const socket=process.env.CCT_SMOKE_SOCKET;
+          assert.equal(socket,process.env.RUNNER_TEMP+'/cct-native/socket');
+          const settings={host:socket,database:'shadow_v00',user:'postgres',port:5432,connectionTimeoutMillis:1500};
+          let owner,apiPool,phase='sandbox check';
+          let admin=new pg.Client({...settings,database:'pilot_trial_local'});
+          const idPatterns=/^[a-f0-9-]{36}$/;
+          const root=new URL('../',import.meta.url);
+          const seedProfiles=[{wallet:'0x'+'1'.repeat(40),venue:'polymarket'},
+                              {wallet:'0x'+'2'.repeat(40),venue:'polymarket'},
+                              {wallet:'0x'+'3'.repeat(40),venue:'limitless'}];
+          try{
+            await admin.connect();
+            const sandbox=(await admin.query("SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')='' AS isolated")).rows[0];
+            assert.equal(sandbox.isolated,true);
+            await admin.query('CREATE DATABASE shadow_v00');
+            await admin.end();
+            owner=new pg.Pool({...settings,max:1});
+            process.env.USER_KEY=randomBytes(32).toString('hex');
+            process.env.FIXTURE_TZ=process.versions.tz;
+            const db={exec:s=>owner.query(s),query:(s,v)=>owner.query(s,v)};
+            const sql=(folder,file)=>loadSource(db,new URL(folder+'/'+file,root));
+            phase='seed C06 credentials and explicitly isolated venue catalog';
+            const users=await baseline(db);
+            assert.equal(users.length,102);
+            await db.exec(`CREATE SCHEMA polygon_live AUTHORIZATION polygon_owner;
+              CREATE TEMP TABLE live_install_input(database_name text,run_id uuid,provenance jsonb);
+              INSERT INTO live_install_input VALUES(current_database(),gen_random_uuid(),'{}');
+              GRANT SELECT ON live_install_input TO polygon_owner;
+              SET ROLE polygon_owner;`);
+            for(const name of ['002-storage.sql','003-initial-derived.sql'])await sql('polygon-live-db-20261113/sql',name);
+            await db.exec(`CREATE TABLE polygon_live.fixture_profiles(
+              source_id uuid PRIMARY KEY REFERENCES polygon.catalog_sources,
+              venue_id uuid NOT NULL REFERENCES polygon.venues,
+              trader_id uuid NOT NULL,revision_id uuid NOT NULL,wallet text NOT NULL,
+              FOREIGN KEY(revision_id,trader_id,source_id,venue_id) REFERENCES polygon.trader_revisions(id,trader_id,source_id,venue_id)
+            );
+            CREATE TABLE polygon_live.fixture_owners(
+              user_id uuid PRIMARY KEY REFERENCES polygon.users,source_id uuid NOT NULL REFERENCES polygon_live.fixture_profiles
+            );
+            CREATE TRIGGER immutable_profile BEFORE UPDATE OR DELETE ON polygon_live.fixture_profiles FOR EACH ROW EXECUTE FUNCTION polygon.immutable_row();
+            CREATE TRIGGER immutable_owner BEFORE UPDATE OR DELETE ON polygon_live.fixture_owners FOR EACH ROW EXECUTE FUNCTION polygon.immutable_row();
+            REVOKE ALL ON TABLE polygon_live.fixture_profiles,polygon_live.fixture_owners FROM PUBLIC,polygon_executor;
+            CREATE FUNCTION polygon_live.source_admitted(uid uuid,src uuid,tr uuid,rev uuid,v uuid)
+            RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $fn$
+              SELECT EXISTS(
+                 SELECT FROM polygon_live.fixture_profiles f JOIN polygon_live.fixture_owners o USING(source_id)
+                 JOIN polygon.catalog_sources c ON (c.id,c.venue_id)=(f.source_id,f.venue_id)
+                 JOIN polygon.traders t ON (t.id,t.source_id,t.venue_id,t.current_revision_id)=(f.trader_id,f.source_id,f.venue_id,f.revision_id)
+                 JOIN polygon.read_scopes r ON r.user_id=o.user_id
+                 JOIN polygon.scope_sources a ON (a.scope_id,a.source_id)=(r.id,f.source_id)
+                 WHERE (o.user_id,f.source_id,f.trader_id,f.revision_id,f.venue_id)=(uid,src,tr,rev,v)
+                   AND c.data_origin='public_api' AND c.paper_start_enabled AND t.paper_start_enabled AND t.external_trader_id=f.wallet
+              )
+            $fn$;
+            ALTER TABLE polygon.catalog_sources DROP CONSTRAINT catalog_sources_data_origin_check;
+            RESET ROLE;`);
+            // Bake exactly three test-only source identities and their venues into a catalog CHECK.
+            await db.exec('BEGIN ISOLATION LEVEL SERIALIZABLE; SET CONSTRAINTS ALL DEFERRED');
+            for(const t of seedProfiles){
+              t.venueId=(await db.query('SELECT id FROM polygon.venues WHERE code=$1',[t.venue])).rows[0].id;
+              t.sourceId=randomUUID();t.traderId=randomUUID();t.revision=randomUUID();
+              await db.query("INSERT INTO polygon.catalog_sources VALUES($1,$2,1,true,true,'public_api')",[t.sourceId,t.venueId]);
+              await db.query("INSERT INTO polygon.traders VALUES($1,$2,$3,1,true,true,$4,$5)",[t.traderId,t.sourceId,t.venueId,t.revision,t.wallet]);
+              await db.query("INSERT INTO polygon.trader_revisions SELECT $1,$2,$3,$4,'Synthetic registered source','https://fixture.invalid/catalog',t,1,t,1 FROM (SELECT clock_timestamp() t) s",[t.revision,t.traderId,t.sourceId,t.venueId]);
+              await db.query('INSERT INTO polygon_live.fixture_profiles VALUES($1,$2,$3,$4,$5)',[t.sourceId,t.venueId,t.traderId,t.revision,t.wallet]);
+            }
+            await db.exec('COMMIT');
+            assert.ok(seedProfiles.every(({sourceId,venueId})=>idPatterns.test(sourceId)&&idPatterns.test(venueId)));
+            const clauses=seedProfiles.map(t=>`(id='${t.sourceId}' AND venue_id='${t.venueId}' AND data_origin='public_api')`).join(' OR ');
+            const ids=seedProfiles.map(t=>`'${t.sourceId}'`).join(',');
+            await db.exec(`ALTER TABLE polygon.catalog_sources ADD CONSTRAINT fixture_catalog_scope CHECK (
+              (${clauses}) OR (id NOT IN (${ids}) AND data_origin='synthetic'))`);
+            for(const [i,user] of users.entries()){
+              if(i===101)continue; // deliberately not allowed any public test source
+              const t=seedProfiles[i===100?2:i%2];
+              await db.query('INSERT INTO polygon_live.fixture_owners VALUES($1,$2)',[user.uid,t.sourceId]);
+              await db.query('INSERT INTO polygon.scope_sources SELECT id,$1 FROM polygon.read_scopes WHERE user_id=$2',[t.sourceId,user.uid]);
+            }
+            await db.exec('SET ROLE polygon_owner');
+            for(const name of ['005-integrity.sql','006-completion.sql','007-start-derived.sql','008-review-derived.sql'])await sql('polygon-live-db-20261113/sql',name);
+            await db.exec('RESET ROLE');
+            phase='exact isolated outbox observer';
+            await sql('delivery','schema.sql');
+            await db.exec("CREATE TABLE demo_delivery.pilot_marker(kind text PRIMARY KEY); INSERT INTO demo_delivery.pilot_marker VALUES ('isolated-public-market-pilot-v1')");
+            await sql('delivery','start-outbox.sql');
+            await sql('delivery','closed-demo-start-observer.sql');
+            await db.exec('CREATE ROLE cct_synthetic_start_api LOGIN IN ROLE polygon_executor');
+            apiPool=new pg.Pool({...settings,user:'cct_synthetic_start_api',max:2});
+            const authRuntime=new PaperService({pool:apiPool,startEnabled:true,calendar:{node:'24.9.0',icu:'77.1',tzdb:'2025b',temporalPolyfill:'0.5.1'},
+              cursor:{page(){throw new Error('not used')}}});
+            const origin='https://synthetic.invalid';
+            const handler=paperHandler({origin,service:authRuntime,ingress:{mode:'direct-test'},readCredentialKey:()=>Buffer.from(process.env.USER_KEY,'hex')});
+            async function call(user,url,post){
+              const headers=['Host','synthetic.invalid','X-Shadow-Login-Id',user.auth.login_id,
+                'Cookie',`__Host-shadow-user-login-${user.auth.login_id}=${user.proof}`,'Sec-Fetch-Site','same-origin'];
+              const bytes=post?Buffer.from(JSON.stringify(post)):null;
+              if(bytes)headers.push('Origin',origin,'X-Shadow-Auth-Request','1','Content-Type','application/json','Content-Length',String(bytes.length));
+              const req=Readable.from(bytes?[bytes]:[]);
+              Object.assign(req,{method:bytes?'POST':'GET',url,rawHeaders:headers});
+              let status,body;
+              await handler(req,{destroyed:false,writeHead(code){status=code},end(raw){body=JSON.parse(raw.toString())}});
+              return {status,body};
+            }
+            const draft=(user,t)=>call(user,'/api/demo/drafts',{requestSchemaVersion:'v1',clientCommandId:randomUUID(),
+              locale:'ru',step:'configure',entryContext:'catalog',venueId:t.venueId,traderId:t.traderId,selectedMode:'fixed',rawBudget:'200',
+              rawFixedAmount:'10',rawCopyPercent:null,rawMarketLimitPercent:'20',rawDailyBuyLimitPercent:'15',proposedTimezone:'Europe/Warsaw'});
+            const review=(user,d)=>call(user,'/api/demo/validate',{requestSchemaVersion:'v1',draftId:d.body.receipt.result.draftId,
+              expectedDraftVersion:d.body.receipt.result.draftVersion,proposedTimezone:'Europe/Warsaw'});
+            phase='wrong trader rejected without a session';
+            for(const [user,target] of [[users[0],seedProfiles[1]],[users[101],seedProfiles[0]]]){
+              const d=await draft(user,target);
+              if(d.status===201){ const v=await review(user,d);assert.equal(v.body.review?.allowedToStart??false,false); }
+              else assert.ok([403,404,409].includes(d.status),JSON.stringify({code:d.body.reasonCode,status:d.status}));
+            }
+            assert.equal((await db.query('SELECT count(*)::int AS n FROM polygon.paper_sessions')).rows[0].n,0);
+            phase='authenticated C06 for all approved accounts';
+            const started=performance.now();
+            const customerSessions=[];
+            for(const [i,user] of users.slice(0,101).entries()){
+              const t=seedProfiles[i===100?2:i%2];
+              const d=await draft(user,t);assert.equal(d.status,201,JSON.stringify({stage:'draft',code:d.body.reasonCode,status:d.status}));
+              const v=await review(user,d);assert.equal(v.status,200);assert.equal(v.body.review.allowedToStart,true);
+              const command={requestSchemaVersion:'v1',clientCommandId:randomUUID(),reviewId:v.body.review.reviewId,
+                expectedDraftVersion:v.body.review.draftVersion,expectedSlot:v.body.review.expectedSlot};
+              const c=await call(user,'/api/sessions',command);
+              assert.equal(c.status,201,JSON.stringify({stage:'C06',code:c.body.reasonCode,status:c.status}));
+              if(i<2||i===100){
+                const again=await call(user,'/api/sessions',command);assert.deepEqual(again.body.receipt,c.body.receipt);
+              }
+              const sessionId=c.body.receipt.result.sessionId;
+              assert.ok(idPatterns.test(sessionId));customerSessions.push(sessionId);
+            }
+            const startMs=Math.round(performance.now()-started);
+            assert.equal(new Set(customerSessions).size,101);
+            const mismatch=await call(users[0],`/api/sessions/${customerSessions[1]}?requestSchemaVersion=v1`);assert.equal(mismatch.status,404);
+            const own=await call(users[100],'/api/sessions/current?requestSchemaVersion=v1');
+            assert.equal(own.status,200);assert.equal(own.body.session.summary.sessionId,customerSessions[100]);
+            phase='observer consumes exact confirmed outbox once';
+            const runs=[];
+            for(let i=0;i<3;i++)runs.push((await db.query('SELECT demo_delivery.consume_confirmed_starts() AS result')).rows[0].result);
+            assert.deepEqual(runs.map(r=>r.subscribed),[64,37,0]);
+            assert.ok(runs.every(r=>r.capacity===0&&r.conflicts===0));
+            const group=(await db.query('SELECT venue,wallet,count(*)::int AS n FROM demo_delivery.start_receipts GROUP BY venue,wallet ORDER BY venue,wallet')).rows;
+            assert.deepEqual(group,[{venue:'limitless',wallet:seedProfiles[2].wallet,n:1},{venue:'polymarket',wallet:seedProfiles[0].wallet,n:50},
+              {venue:'polymarket',wallet:seedProfiles[1].wallet,n:50}]);
+            const active=(await db.query("SELECT count(*)::int AS n FROM polygon.paper_sessions s JOIN polygon.user_session_slots sl ON sl.current_session_id=s.id AND sl.user_id=s.user_id WHERE s.version=1 AND s.lifecycle='active'")).rows[0].n;
+            assert.equal(active,101);
+            const wrong=(await db.query(`SELECT count(*)::int AS n FROM demo_delivery.start_receipts r JOIN polygon.paper_sessions s ON s.id=r.session_id
+              JOIN polygon_live.fixture_owners o ON o.user_id=s.user_id JOIN polygon_live.fixture_profiles f ON f.source_id=o.source_id
+              WHERE (r.wallet,r.trader_revision_id) IS DISTINCT FROM (f.wallet,f.revision_id)`)).rows[0].n;
+            assert.equal(wrong,0);
+            console.log(JSON.stringify({status:'PASS',scope:'real C04/C05/C06 handler and outbox observer with an explicitly scoped synthetic catalog; no purchases',
+              polymarketSeats:[50,50],limitlessSeats:1,uniqueActiveSessions:active,startMs,observerBatches:runs.map(r=>r.subscribed),
+              copiedReceiptsOnReplay:0,crossSourceRefusals:2,crossAccountReadRefused:true,misrouted:wrong}));
+          }catch(e){console.error(JSON.stringify({error:e.name,stage:phase,code:e.code,message:e.message?.slice(0,210)}));process.exitCode=1}
+          finally{await apiPool?.end();await owner?.end();await admin.end().catch(()=>{});}
+          CCT_TEST
+          "$node" ./cct-two-source-start.mjs | tee "$dir/check-result-start.json"
+          cd "$dir/kit/finance"
+          cat > bounded-writer.patch <<'CCT_PATCH'
+          --- a/tools/oracle-collectors/install/postgres/010-writer.sql
+          +++ b/tools/oracle-collectors/install/postgres/010-writer.sql
+          @@ -251,9 +251,23 @@
+            AND jsonb_typeof(req->'evidenceRef')='string' AND length(req->>'evidenceRef') BETWEEN 1 AND 256;
+           END $$;
+           
+          +-- Candidate scope provisioned by the trusted operator on the authoritative paper ledger.
+          +-- Do not populate from collector input. Existing sessions without a bounded run retain their policy.
+          +CREATE TABLE live_buy_core.bounded_paper_run(
+          + session_id uuid PRIMARY KEY REFERENCES live_buy_core.scopes(session_id),
+          + run_id uuid NOT NULL UNIQUE,
+          + release_id uuid NOT NULL,
+          + mode text NOT NULL CHECK(mode='virtual-only'),
+          + expires_at timestamptz NOT NULL,
+          + intent_id uuid,
+          + FOREIGN KEY(session_id,intent_id) REFERENCES live_buy_core.intents(session_id,id) DEFERRABLE INITIALLY DEFERRED
+          +);
+          +REVOKE ALL ON live_buy_core.bounded_paper_run FROM PUBLIC;
+          +
+           CREATE FUNCTION live_buy_core.reserve(sid uuid,req jsonb) RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+           DECLARE h bigint;c live_buy_core.receipts;s live_buy_core.scopes;st jsonb;p jsonb;d jsonb;
+            desired jsonb;qty jsonb;steps jsonb;notional jsonb;cash jsonb;t timestamptz;day date;z jsonb:=live_buy_core.q(0,1);
+          + bounded live_buy_core.bounded_paper_run;
+           BEGIN
+            IF current_setting('transaction_isolation')<>'serializable' THEN RAISE EXCEPTION 'serializable required' USING ERRCODE='25001';END IF;
+            IF live_buy_core.shape(req,'reserve') IS DISTINCT FROM true THEN RAISE EXCEPTION 'invalid reserve request' USING ERRCODE='22023';END IF;
+          @@ -279,6 +293,16 @@
+            qty:=live_buy_core.mulq(live_buy_core.q(div((steps->>'n')::numeric,(steps->>'d')::numeric),1),req->'quantityStep');
+            IF live_buy_core.positive(qty) IS DISTINCT FROM true THEN RAISE EXCEPTION 'normalized quantity empty' USING ERRCODE='22023';END IF;
+            notional:=live_buy_core.mulq(qty,req->'priceCap');cash:=live_buy_core.addq(notional,req->'feeCashBound');
+          + SELECT * INTO bounded FROM live_buy_core.bounded_paper_run b WHERE b.session_id=sid;
+          + IF FOUND THEN
+          +  IF bounded.mode<>'virtual-only' OR bounded.release_id<>s.release_id OR bounded.expires_at<=clock_timestamp()
+          +  THEN RAISE EXCEPTION 'bounded paper scope inactive' USING ERRCODE='55000'; END IF;
+          +  IF bounded.intent_id IS NOT NULL
+          +  THEN RAISE EXCEPTION 'bounded paper purchase limit reached' USING ERRCODE='P7501'; END IF;
+          +  UPDATE live_buy_core.bounded_paper_run b SET intent_id=(req->>'intentId')::uuid
+          +   WHERE b.session_id=sid AND b.run_id=bounded.run_id AND b.intent_id IS NULL;
+          +  IF NOT FOUND THEN RAISE EXCEPTION 'bounded paper scope changed' USING ERRCODE='40001'; END IF;
+          + END IF;
+            INSERT INTO live_buy_core.intents VALUES(sid,(req->>'intentId')::uuid,(req->>'observationId')::uuid,(req->>'commandId')::uuid,h+1,
+            req->>'conditionId',req->>'tokenId',req,qty,notional,cash,t,t+(req->>'delayMs')::integer*interval '1 millisecond',day);
+            INSERT INTO live_buy_core.reservation_events VALUES(sid,(req->>'intentId')::uuid,'grant',notional,cash,z);
+          @@ -309,6 +333,11 @@
+            END IF;
+            IF h::text<>req->>'expectedVersion' THEN RAISE EXCEPTION 'financial version conflict' USING ERRCODE='40001';END IF;
+            SELECT * INTO STRICT i FROM live_buy_core.intents WHERE session_id=sid AND id=(req->>'intentId')::uuid;
+          + IF EXISTS(SELECT FROM live_buy_core.bounded_paper_run b
+          +     JOIN live_buy_core.scopes sc ON sc.session_id=b.session_id
+          +     WHERE b.session_id=sid AND (b.intent_id IS DISTINCT FROM i.id OR b.release_id<>sc.release_id
+          +       OR b.mode<>'virtual-only' OR b.expires_at<=clock_timestamp()))
+          + THEN RAISE EXCEPTION 'bounded paper settlement not authorized' USING ERRCODE='55000'; END IF;
+            IF EXISTS(SELECT FROM live_buy_core.executions WHERE session_id=sid AND intent_id=i.id) THEN RAISE EXCEPTION 'intent already settled' USING ERRCODE='23505';END IF;
+            SELECT * INTO STRICT s FROM live_buy_core.scopes WHERE session_id=sid;
+            t:=live_buy_core.decision_time();
+          CCT_PATCH
+          writer=tools/oracle-collectors/install/postgres/010-writer.sql
+          mkdir -p "src/$(dirname "$writer")"
+          git -C "$dir/repo" show "$CANDIDATE_COMMIT:$writer" > "src/$writer"
+          test "$(git hash-object "src/$writer")" = "b898bcd883f397149679dfcafb2065db5bb53213"
+          (cd src && patch --batch --forward -p1 < ../bounded-writer.patch)
+          export CCT_CORE_SOURCE="src/$writer"
+          python3 - <<'CCT_EXTRACT'
+          import os
+          from pathlib import Path
+          s=Path(os.environ['CCT_CORE_SOURCE']).read_text()
+          a='CREATE SCHEMA live_buy_core AUTHORIZATION polygon_owner;'
+          b='-- Run as polygon_owner, only after the pinned live/resume baseline and core sources.'
+          assert s.count(a)==s.count(b)==1
+          Path('bounded-core-ci.sql').write_text('BEGIN;\n'+s[s.index(a):s.index(b)]+'\nCOMMIT;\n')
+          CCT_EXTRACT
+          cat > link-c06-scopes.mjs <<'CCT_LINK'
+          import assert from 'node:assert/strict';
+          const wallets=['0x'+'1'.repeat(40),'0x'+'2'.repeat(40)];
+          const q=(n,d)=>({n,d});
+          export async function witnessC06(pool){
+            const read=async()=> (await pool.query(`
+              SELECT s.id AS sid,s.user_id AS owner,s.start_receipt_id AS start_receipt,sn.id AS initial_snapshot,
+                st.id AS settings, p.operator_run_id AS release_id, s.iana_timezone AS timezone, d.wallet AS wallet,
+                s.trader_revision_id AS revision, st.budget_n::text,st.budget_d::text,st.market_n::text,st.market_d::text,
+                st.daily_n::text,st.daily_d::text
+              FROM demo_delivery.start_receipts d
+              JOIN polygon.outbox_events o ON (o.id,o.session_id)=(d.outbox_id,d.session_id)
+              JOIN polygon.paper_sessions s ON (s.id,s.start_receipt_id,s.trader_revision_id)=(d.session_id,o.receipt_id,d.trader_revision_id)
+              JOIN polygon.command_receipts cr ON (cr.id,cr.result_session_id,cr.user_id)=(s.start_receipt_id,s.id,s.user_id)
+              JOIN polygon.user_session_slots slot ON (slot.id,slot.current_session_id,slot.user_id)=(s.slot_id,s.id,s.user_id)
+              JOIN polygon.session_snapshots sn ON (sn.session_id,sn.version)=(s.id,1)
+              JOIN polygon.settings_revisions st ON (st.session_id,st.id)=(s.id,s.current_settings_revision_id)
+              CROSS JOIN polygon_live.installation p
+              WHERE d.venue='polymarket' AND cr.command_type='C06' AND cr.outcome='succeeded' AND s.lifecycle='active'
+                AND o.kind='paper_session.started' AND o.consumer_name='paper_start_observer' AND s.version=1
+              ORDER BY d.wallet,s.user_id`)).rows;
+            const before=await read();
+            assert.equal(before.length,100);
+            for(const key of ['sid','owner','start_receipt','initial_snapshot','settings']){
+              assert.equal(new Set(before.map(x=>x[key])).size,100,key);
+            }
+            assert.deepEqual(wallets.map(w=>before.filter(r=>r.wallet===w).length),[50,50]);
+            const people=wallets.flatMap((w,trader)=>before.filter(r=>r.wallet===w).map(r=>({...r,trader,commits:0})));
+            people.sort((x,y)=>x.owner.localeCompare(y.owner));
+            const fair=wallets.map((_,i)=>people.filter(a=>a.trader===i));
+            return {people:fair[0].flatMap((a,i)=>[a,fair[1][i]]),before,read};
+          }
+          export async function initializeFromC06(client,people){
+            for(const f of [
+              'FOREIGN KEY(session_id,owner_id) REFERENCES polygon.paper_sessions(id,user_id)',
+              'FOREIGN KEY(session_id,initial_snapshot_ref) REFERENCES polygon.session_snapshots(session_id,id)'
+            ])await client.query('ALTER TABLE live_buy_core.scopes ADD '+f);
+            for(const a of people){
+              await client.query('SELECT live_buy_core.bootstrap($1,$2,$3,$4,$5,$6,$7,$8)',[
+                a.sid,a.owner,a.release_id,a.initial_snapshot,q(a.budget_n,a.budget_d),q(a.market_n,a.market_d),q(a.daily_n,a.daily_d),a.timezone
+              ]);
+            }
+            const scope=(await client.query(`SELECT s.session_id,s.owner_id,s.initial_snapshot_ref,s.release_id,s.budget,s.position_limit,s.daily_limit
+               FROM live_buy_core.scopes s ORDER BY session_id`)).rows;
+            assert.equal(scope.length,people.length);
+            const links=new Map(people.map(a=>[a.sid,a]));
+            for(const r of scope){
+              const a=links.get(r.session_id);
+              assert.ok(a);assert.equal(r.owner_id,a.owner);assert.equal(r.initial_snapshot_ref,a.initial_snapshot);assert.equal(r.release_id,a.release_id);
+              assert.deepEqual(r.budget,q(a.budget_n,a.budget_d));
+              assert.deepEqual(r.position_limit,q(a.market_n,a.market_d));
+              assert.deepEqual(r.daily_limit,q(a.daily_n,a.daily_d));
+            }
+          }
+          CCT_LINK
+          cat > c06-bounded.mjs <<'CCT_BOUNDED'
+          import assert from 'node:assert/strict';
+          import {randomUUID} from 'node:crypto';
+          import {readFile,mkdtemp,rm} from 'node:fs/promises';
+          import {createServer,createConnection} from 'node:net';
+          import {setTimeout as delay} from 'node:timers/promises';
+          import pg from '../api/node_modules/pg/lib/index.js';
+          import {witnessC06,initializeFromC06} from './link-c06-scopes.mjs';
+          const socket=process.env.CCT_SMOKE_SOCKET;
+          assert.equal(socket, process.env.RUNNER_TEMP+'/cct-native/socket');
+          const pool=new pg.Pool({host:socket,database:'shadow_v00',port:5432,user:'postgres',max:7});
+          const q=(n,d=1)=>({n:String(n),d:String(d)});
+          const one=async(c,s,v)=>(await c.query(s,v)).rows[0];
+          function request(a,start){
+            return {commandId:randomUUID(),intentId:randomUUID(),observationId:randomUUID(),expectedVersion:'1',
+              conditionId:'bounded-c06-'+start,tokenId:'123',sizingRevisionId:a.settings,admissionRevisionId:a.settings,
+              evidenceRef:'ci-bound-'+start,desiredNotional:q(1),fullQuantity:q(2),quantityStep:q(1),
+              priceCap:q(1,2),feeCashBound:q(0),delayMs:'0'};
+          }
+          async function book(client,a,reserve){
+            const res=await one(client,'SELECT live_buy_core.reserve($1,$2) AS result',[a.sid,reserve]);
+            assert.equal(res.result.intentId,reserve.intentId);
+            await client.query('SELECT pg_sleep(.003)');
+            const {ms}=await one(client,`SELECT ceil(extract(epoch FROM admitted_at)*1000)::bigint AS ms
+              FROM live_buy_core.intents WHERE session_id=$1 AND id=$2`,[a.sid,reserve.intentId]);
+            const settle={commandId:randomUUID(),intentId:reserve.intentId,
+              expectedVersion:String(Number(reserve.expectedVersion)+1),evidenceRef:reserve.evidenceRef,
+              confirmationId:randomUUID(),fills:[{fillId:randomUUID(),price:q(1,2),quantityGross:q(2),quantityFee:q(0),
+              cashFee:q(0),executedAt:new Date(Number(ms)).toISOString()}]};
+            const {result}=await one(client,'SELECT live_buy_core.settle($1,$2) AS result',[a.sid,settle]);
+            await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+            return {result,settle};
+          }
+          const begin=async c=>c.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+          async function run(a,rollbackWinner){
+            const A=await pool.connect(),B=await pool.connect();
+            const x=request(a,'A'), y=request(a,'B');
+            let contender;
+            try{
+              await begin(A);
+              const pa=(await one(A,'SELECT pg_backend_pid() AS pid')).pid;
+              const pb=(await one(B,'SELECT pg_backend_pid() AS pid')).pid;
+              assert.notEqual(pa,pb);
+              const first=await book(A,a,x);
+              await begin(B);
+              contender=book(B,a,y).then(r=>({r}),e=>({e}));
+              let overlap=false;
+              for(let i=0;i<100;i++){
+                if((await one(pool,'SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS overlaps',[pa,pb])).overlaps){overlap=true;break;}
+                await delay(15);
+              }
+              assert.equal(overlap,true);
+              await A.query(rollbackWinner?'ROLLBACK':'COMMIT');
+              let outcome=await contender;
+              if(outcome.e){
+                assert.equal(outcome.e.code,'40001');
+                assert.match(outcome.e.message,/could not serialize access/);
+                await B.query('ROLLBACK');
+                await begin(B);
+                y.expectedVersion=rollbackWinner?'1':'3';
+                outcome=await book(B,a,y).then(r=>({r}),e=>({e}));
+              }
+              if(rollbackWinner){
+                assert.ok(outcome.r,outcome.e?.message);
+                await B.query('COMMIT');
+              }else{
+                assert.equal(outcome.e?.code,'P7501');
+                await B.query('ROLLBACK');
+              }
+              const winner=rollbackWinner?outcome.r:first;
+              const loser=rollbackWinner?x:y;
+              await begin(B);
+              const replay=await one(B,'SELECT live_buy_core.settle($1,$2) AS result',[a.sid,winner.settle]);
+              await B.query('COMMIT');
+              assert.deepEqual(replay.result,winner.result);
+              const summary=await one(pool,`SELECT live_buy_core.valid($1) AS valid,
+                (SELECT count(*)::int FROM live_buy_core.journal_entries WHERE session_id=$1 AND account='paper_cash') AS debits,
+                (SELECT count(*)::int FROM live_buy_core.intents WHERE session_id=$1 AND id=$2) AS losing_rows,
+                (SELECT count(*)::int FROM live_buy_core.reservation_events WHERE session_id=$1 AND kind='grant') AS grants,
+                (SELECT count(*)::int FROM live_buy_core.receipts WHERE session_id=$1) AS receipts`,[a.sid,loser.intentId]);
+              assert.deepEqual(summary,{valid:true,debits:1,losing_rows:0,grants:1,receipts:2});
+              return {winnerRolledBack:rollbackWinner,...summary,overlap:true,exactReceipt:true};
+            }finally{
+              await A.query('ROLLBACK').catch(()=>{});
+              await contender?.catch(()=>{});
+              await B.query('ROLLBACK').catch(()=>{});
+              A.release();B.release();
+            }
+          }
+          async function loseCommitReply(a){
+            const dir=await mkdtemp(process.env.RUNNER_TEMP+'/cct-lost-ack-');
+            let guarded=false, commitSeen=false, front, back;
+            let frames=Buffer.alloc(0);
+            const server=createServer(client=>{
+              front=client;
+              back=createConnection({path:socket+'/.s.PGSQL.5432'});
+              front.on('error',()=>back.destroy());
+              back.on('error',()=>front.destroy());
+              front.on('close',()=>back.destroy());
+              back.on('close',()=>front.destroy());
+              front.on('data',bytes=>back.write(bytes));
+              back.on('data',bytes=>{
+                if(!guarded){front.write(bytes);return;}
+                frames=Buffer.concat([frames,bytes]);
+                while(frames.length>=5){
+                  const size=frames.readUInt32BE(1)+1;
+                  if(size<5 || size>1048576){front.destroy();back.destroy();return;}
+                  if(frames.length<size)return;
+                  if(frames[0]===67 && frames.subarray(5,size-1).toString('utf8')==='COMMIT'){
+                    commitSeen=true;
+                    // The database committed. Drop the reply and the transport before the writer can receive it.
+                    front.destroy();back.destroy();return;
+                  }
+                  frames=frames.subarray(size);
+                }
+              });
+            });
+            const start=()=>new Promise((resolve,reject)=>{
+              server.once('error',reject);server.listen(dir+'/.s.PGSQL.5432',resolve);
+            });
+            const writer=new pg.Client({host:dir,database:'shadow_v00',port:5432,user:'postgres',
+              ssl:false,connectionTimeoutMillis:1500,query_timeout:5000});
+            writer.on('error',()=>{});
+            try{
+              await start();await writer.connect();await begin(writer);
+              const purchase=await book(writer,a,request(a,'lost-reply'));
+              guarded=true;
+              await assert.rejects(writer.query('COMMIT'),/terminat|closed|reset/i);
+              assert.equal(commitSeen,true);
+              const recovered=await one(pool,'SELECT result FROM live_buy_core.receipts WHERE session_id=$1 AND command_id=$2 AND kind=\'settle\'',
+                [a.sid,purchase.settle.commandId]);
+              assert.deepEqual(recovered.result,purchase.result);
+              const again=await pool.connect();
+              try{
+                await begin(again);
+                assert.deepEqual((await one(again,'SELECT live_buy_core.settle($1,$2) AS result',[a.sid,purchase.settle])).result,recovered.result);
+                await again.query('COMMIT');
+                const loser=request(a,'after-lost-reply');loser.expectedVersion='3';
+                await begin(again);
+                await assert.rejects(book(again,a,loser),{code:'P7501'});
+              }finally{await again.query('ROLLBACK').catch(()=>{});again.release();}
+              const counts=await one(pool,`SELECT live_buy_core.valid($1) AS valid,
+                (SELECT count(*)::int FROM live_buy_core.journal_entries WHERE session_id=$1 AND account='paper_cash') AS debits,
+                (SELECT count(*)::int FROM live_buy_core.executionS WHERE session_id=$1) AS executions,
+                (SELECT count(*)::int FROM live_buy_core.receipts WHERE session_id=$1) AS receipts`,[a.sid]);
+              assert.deepEqual(counts,{valid:true,debits:1,executions:1,receipts:2});
+              return {commitFrameDropped:true,recoveredExact:true,distinctRetryCapped:true,...counts};
+            }finally{
+              await writer.end().catch(()=>{});
+              front?.destroy();back?.destroy();
+              await new Promise(resolve=>server.close(()=>resolve()));
+              await rm(dir,{recursive:true,force:true});
+            }
+          }
+          
+          try{
+            const verified=await one(pool,`SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses')=''
+              AND current_setting('server_version_num')='170012' AS isolated`);
+            assert.equal(verified.isolated,true);
+            await pool.query(await readFile('./bounded-core-ci.sql','utf8'));
+            const {people}=await witnessC06(pool);
+            const accounts=people.slice(0,4);
+            const setup=await pool.connect();
+            try{
+              await begin(setup);
+              await initializeFromC06(setup,accounts);
+              for(const a of [accounts[0],accounts[1],accounts[3]]){
+                await setup.query(`INSERT INTO live_buy_core.bounded_paper_run
+                  (session_id,run_id,release_id,mode,expires_at)
+                  VALUES($1,$2,$3,'virtual-only',clock_timestamp()+interval '10 minutes')`,
+                  [a.sid,randomUUID(),a.release_id]);
+              }
+              await setup.query('COMMIT');
+              // Same exact stock-derived core in an ordinary C06 account as the funded control.
+              for(const [idx,tag] of ['A','B'].entries()){
+                const ordinary=request(accounts[2],tag);
+                ordinary.expectedVersion=String(1+idx*2);
+                await begin(setup);await book(setup,accounts[2],ordinary);await setup.query('COMMIT');
+              }
+            }finally{await setup.query('ROLLBACK').catch(()=>{});setup.release();}
+            const report=[await run(accounts[0],false),await run(accounts[1],true)];
+            const lost=await loseCommitReply(accounts[3]);
+            console.log('C06_BOUNDED_LOST_REPLY_PASS '+JSON.stringify(lost));
+            console.log('C06_BOUNDED_CORE_RACES_PASS '+JSON.stringify({scope:'C06-created accounts and patched ledger core; no stock financial wrapper or real data',report}));
+          }finally{await pool.end();}
+          CCT_BOUNDED
+          "$node" ./c06-bounded.mjs
+      - name: Remove disposable database and volumes
+        if: always()
+        run: docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
