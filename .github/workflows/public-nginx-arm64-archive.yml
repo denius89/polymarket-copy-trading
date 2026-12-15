@@ -1,0 +1,100 @@
+name: Public NGINX ARM64 Docker archive check
+on:
+  push:
+    branches: [test/nginx-arm64-offline-archive]
+    paths: [.github/workflows/public-nginx-arm64-archive.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - name: Rebuild public fixture, load, inspect, and remove
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          tag=closed-nginx-operator-review:1.30.6-arm64
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; cd /; rm -rf -- "$tmp"' EXIT
+          test "$(uname -m)" = aarch64
+          docker version --format '{{.Server.Version}}'
+          docker info --format '{{.Driver}}'
+          cat > fetch.py <<'PY_FETCH'
+          import hashlib, json, os, re, sys, urllib.parse, urllib.request
+          from pathlib import Path
+          w=Path(__file__).resolve().parent
+          repo='library/nginx'
+          manifest='sha256:301e77a30f7f3ca9799b92bdb7bb3f1779303bc5b0b773bf2e48b597fea79dcd'
+          config='sha256:7e7544160523d3d40f70c5083bb54e9a6eef59a4660c49c67e391852a1ccfda4'
+          host='https://registry-1.docker.io/v2/'+repo
+          def get(u,headers={},cap=1048576):
+           with urllib.request.urlopen(urllib.request.Request(u,headers=headers),timeout=15) as f:
+            b=f.read(cap+1);assert len(b)<=cap;return b
+          def digest(b):return 'sha256:'+hashlib.sha256(b).hexdigest()
+          t=json.loads(get('https://auth.docker.io/token?'+urllib.parse.urlencode(dict(service='registry.docker.io',scope='repository:'+repo+':pull'))))['token']
+          h={'Authorization':'Bearer '+t}
+          m=get(host+'/manifests/'+manifest,h|{'Accept':'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'})
+          assert digest(m)==manifest
+          j=json.loads(m); c=j['config']; assert c['digest']==config
+          raw=get(host+'/blobs/'+c['digest'],h);assert len(raw)==c['size'] and digest(raw)==config
+          jconfig=json.loads(raw);assert jconfig['architecture']=='arm64' and jconfig['os']=='linux'
+          layers=j['layers']; assert 1<=len(layers)<=12 and all(re.fullmatch(r'sha256:[a-f0-9]{64}',l['digest']) for l in layers)
+          sizes=sum(x['size'] for x in layers)
+          assert sizes<48*1024*1024
+          out=w/'offline-nginx-official-arm64';out.mkdir(mode=0o700,exist_ok=True)
+          (out/'manifest.json').write_bytes(m);(out/'config.json').write_bytes(raw)
+          print('PINNED_NGINX_OCI_METADATA_PASS arch=linux/arm64 layers='+str(len(layers))+' compressed_layer_bytes='+str(sizes),flush=True)
+          if sys.argv[1:]!=['--fetch-layers']:sys.exit()
+          for l in layers:
+           p=out/l['digest'].split(':')[1];b=get(host+'/blobs/'+l['digest'],h,cap=l['size'])
+           assert len(b)==l['size'] and digest(b)==l['digest']
+           p.write_bytes(b)
+           print('VERIFIED_LAYER_BYTES',l['size'],flush=True)
+          print('VERIFIED_ALL_OFFLINE_OCI_LAYERS',flush=True)
+          PY_FETCH
+          cat > build.py <<'PY_BUILD'
+          import gzip, hashlib, io, json, os, re, tarfile
+          from pathlib import Path
+          w=Path(__file__).resolve().parent
+          p=w/'offline-nginx-official-arm64'
+          m_bytes=(p/'manifest.json').read_bytes();c_bytes=(p/'config.json').read_bytes()
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          expected_m='301e77a30f7f3ca9799b92bdb7bb3f1779303bc5b0b773bf2e48b597fea79dcd';expected_c='7e7544160523d3d40f70c5083bb54e9a6eef59a4660c49c67e391852a1ccfda4'
+          assert sha(m_bytes)==expected_m and sha(c_bytes)==expected_c
+          m=json.loads(m_bytes);c=json.loads(c_bytes)
+          assert c['os']=='linux' and c['architecture']=='arm64'
+          descriptors=m['layers']; diff=c['rootfs']['diff_ids']
+          assert len(descriptors)==len(diff)
+          layers={}
+          for i,d in enumerate(descriptors):
+           digest=d['digest'].split(':')[1];raw=(p/digest).read_bytes()
+           assert sha(raw)==digest and len(raw)==d['size']
+           with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            u=stream.read(44*1024*1024+1)
+           assert len(u)<=44*1024*1024 and 'sha256:'+sha(u)==diff[i]
+           layers[digest+'/layer.tar']=u
+          size=sum(map(len,layers.values()));assert size<100*1024*1024
+          conf_read=expected_c+'.json'
+          image_manifest=[dict(Config=conf_read,RepoTags=['closed-nginx-operator-review:1.30.6-arm64'],Layers=list(layers))]
+          files={conf_read:c_bytes,'manifest.json':json.dumps(image_manifest,separators=(',',':')).encode(),**layers}
+          out=w/'closed-nginx-1.30.6-linux-arm64-offline-image.tar.gz'
+          with out.open('wb') as raw,gzip.GzipFile(fileobj=raw,mode='wb',mtime=0,filename='') as gz,tarfile.open(fileobj=gz,mode='w') as t:
+           for name,v in sorted(files.items()):
+            i=tarfile.TarInfo(name);i.mode=0o644;i.mtime=0;i.size=len(v);t.addfile(i,io.BytesIO(v))
+          with tarfile.open(out) as t:
+           assert set(t.getnames())==set(files)
+           for i in t:assert i.isfile() and t.extractfile(i).read()==files[i.name]
+          print(out.name,out.stat().st_size,sha(out.read_bytes()),'expanded_layer_bytes',size)
+          PY_BUILD
+          python3 fetch.py --fetch-layers
+          python3 build.py
+          file=closed-nginx-1.30.6-linux-arm64-offline-image.tar.gz
+          gzip -dc "$file" > image.tar
+          sha256sum -c <(printf '%s  -\n' 1de41c4029bcd6221ce1baf9b6e7a0d2a38fce2d870b8073fe9e93ad121cd6bc) < image.tar
+          if docker image inspect "$tag" >/dev/null 2>&1; then exit 12; fi
+          docker image load -i "$file"
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$tag")" = 'sha256:7e7544160523d3d40f70c5083bb54e9a6eef59a4660c49c67e391852a1ccfda4 linux/arm64'
+          docker image rm "$tag"
+          if docker image inspect "$tag" >/dev/null 2>&1; then exit 13; fi
+          echo 'NGINX_ARM64_DOCKER_LOAD_INSPECT_CLEANUP_PASS'
